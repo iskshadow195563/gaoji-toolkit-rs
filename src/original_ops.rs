@@ -164,6 +164,31 @@ pub fn format_timeout_seconds(ms: u32) -> String {
     text
 }
 
+pub fn display_width_from_size(size: &str) -> Option<u32> {
+    size.trim()
+        .split(['x', 'X'])
+        .next()
+        .and_then(|w| w.trim().parse::<u32>().ok())
+}
+
+/// Original `GetDensDPI(dp, width) = round(width * 160 / dp)`.
+pub fn dp_to_dpi(width: u32, dp: u32) -> Option<u32> {
+    if dp == 0 || width == 0 {
+        None
+    } else {
+        Some(((width as f64 * 160.0) / dp as f64).round() as u32)
+    }
+}
+
+/// Original `GetDensDP(dpi, width) = round(width * 160 / dpi)`.
+pub fn dpi_to_dp(width: u32, dpi: u32) -> Option<u32> {
+    if dpi == 0 || width == 0 {
+        None
+    } else {
+        Some(((width as f64 * 160.0) / dpi as f64).round() as u32)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -282,5 +307,16 @@ mod tests {
         assert_eq!(format_timeout_seconds(60_000), "60");
         assert_eq!(format_timeout_seconds(12_500), "12.5");
         assert_eq!(format_timeout_seconds(2_147_483_647), "2147483.647");
+    }
+
+    #[test]
+    fn display_density_conversions_match_original_rounding() {
+        assert_eq!(display_width_from_size("1080x2400"), Some(1080));
+        assert_eq!(display_width_from_size("720X1600"), Some(720));
+        assert_eq!(display_width_from_size(""), None);
+        assert_eq!(dp_to_dpi(1080, 360), Some(480));
+        assert_eq!(dp_to_dpi(1080, 0), None);
+        assert_eq!(dpi_to_dp(1080, 440), Some(393));
+        assert_eq!(dpi_to_dp(1080, 0), None);
     }
 }

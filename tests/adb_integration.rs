@@ -863,3 +863,38 @@ async fn package_info_and_uninstall_lock_use_original_service_calls() {
     assert!(log.contains("-s FAKE123 shell service call package 133  s16  com.a i32 1 i32 0"), "{log}");
     assert!(log.contains("-s FAKE123 shell service call package 133  s16  com.a i32 0 i32 0"), "{log}");
 }
+
+
+#[tokio::test]
+async fn phone_screenshot_can_pull_to_screenshots_and_delete_remote() {
+    let h = Harness::new(
+        vec![
+            rule("/system/bin/screencap", ""),
+            rule("pull", "1 file pulled, 0 skipped.\r\n"),
+            rule("rm /sdcard", ""),
+        ],
+        json!({}),
+    );
+    let dest_dir = h.path().join("Screenshots");
+    let ev = run_job(Job::PhoneScreenshot {
+        adb: h.exe.display().to_string(),
+        serial: "FAKE123".to_string(),
+        filename: "2026-12-31_04-15-00.png".to_string(),
+        push_to_pc: true,
+        delete_after: true,
+        dest_dir: dest_dir.display().to_string(),
+    })
+    .await;
+    match ev {
+        Event::PhoneScreenshot { result: Ok(msg), .. } => {
+            assert!(msg.contains("已推送"));
+            assert!(msg.contains("Screenshots"));
+        }
+        other => panic!("unexpected phone screenshot event: {other:?}"),
+    }
+    assert!(dest_dir.is_dir());
+    let log = h.log_text();
+    assert!(log.contains("-s FAKE123 shell /system/bin/screencap -p /sdcard/2026-12-31_04-15-00.png"), "{log}");
+    assert!(log.contains(&format!("-s FAKE123 pull /sdcard/2026-12-31_04-15-00.png {}", dest_dir.display())), "{log}");
+    assert!(log.contains("-s FAKE123 shell rm /sdcard/2026-12-31_04-15-00.png"), "{log}");
+}

@@ -55,6 +55,8 @@ struct Settings {
     ass_help: bool,
     auto_fill: bool,
     push_path: String,
+    push_to_pc: bool,
+    push_to_pc_delete: bool,
 }
 
 impl Default for Settings {
@@ -69,6 +71,8 @@ impl Default for Settings {
             ass_help: false,
             auto_fill: false,
             push_path: "/sdcard/".to_string(),
+            push_to_pc: false,
+            push_to_pc_delete: false,
         }
     }
 }
@@ -220,6 +224,7 @@ pub struct GaojiApp {
     rounded_padding_choice: String,
     size_input: String,
     density_input: String,
+    density_unit_dp: bool,
     font_input: f32,
     win_anim_input: f32,
     trans_anim_input: f32,
@@ -239,6 +244,7 @@ pub struct GaojiApp {
     packages_loaded: bool,
     selected_pkg: Option<String>,
     apk_dest_dir: String,
+    screenshots_dir: PathBuf,
     log_dir: PathBuf,
     google_checks: [bool; 18],
     foreground_pkg: String,
@@ -430,6 +436,7 @@ impl GaojiApp {
             rounded_padding_choice: "默认".to_string(),
             size_input: String::new(),
             density_input: String::new(),
+            density_unit_dp: false,
             font_input: 1.0,
             win_anim_input: 1.0,
             trans_anim_input: 1.0,
@@ -449,6 +456,7 @@ impl GaojiApp {
             packages_loaded: false,
             selected_pkg: None,
             apk_dest_dir,
+            screenshots_dir: exe_dir.join("Screenshots"),
             log_dir,
             google_checks: [false; 18],
             foreground_pkg: "获取中...".to_string(),
@@ -540,7 +548,8 @@ impl GaojiApp {
             | Job::PackageInfo { .. }
             | Job::UninstallLockQuery { .. }
             | Job::UninstallLockSet { .. } => (true, false),
-            Job::Shell { kind: ActionKind::Other, .. } => (false, true),
+            Job::Shell { kind: ActionKind::Other, .. }
+            | Job::PhoneScreenshot { .. } => (false, true),
             _ => (false, false),
         };
         let topic = job_topic(&job);
@@ -1272,6 +1281,16 @@ impl GaojiApp {
                         self.set_status(format!("截圖已儲存：{dest}（{w}×{h}）"));
                     }
                     Err(e) => self.set_error(format!("截圖失敗：{e}")),
+                }
+            }
+            Event::PhoneScreenshot { serial, result } => {
+                if self.selected_serial.as_deref() != Some(serial.as_str()) {
+                    return;
+                }
+                self.input_busy = false;
+                match result {
+                    Ok(msg) => self.set_status(msg),
+                    Err(e) => self.set_error(format!("手机截屏失败：{e}")),
                 }
             }
             Event::Script { serial, result } => {
@@ -2158,19 +2177,144 @@ impl GaojiApp {
             }
         });
         ui.add_space(6.0);
-        ui.label(RichText::new("顯示密度 (DPI)").strong());
+        ui.label(RichText::new("顯示密度").strong());
+        let width = original_ops::display_width_from_size(&st.wm_size);
+        if let (Some(w), Ok(current_dpi)) = (
+            width,
+            st.wm_density.trim().parse::<u32>(),
+        ) {
+            if let Some(dp) = original_ops::dpi_to_dp(w, current_dpi) {
+                ui.label(format!(
+                    "顯示密度(DPI)：{current_dpi}   最小寬度(dp)：{dp}"
+                ));
+            }
+        }
         ui.horizontal(|ui| {
-            ui.add(egui::TextEdit::singleline(&mut self.density_input).hint_text("例如 440").desired_width(120.0));
-            let apply_ok = self.density_input.trim().parse::<u32>().is_ok();
-            if ui.add_enabled(apply_ok, egui::Button::new("套用密度")).clicked() {
-                if let Some(job) = make_shell(adb_opt.clone(), serial_opt.clone(), format!("wm density {}", self.density_input.trim()), ActionKind::Display, "套用顯示密度") {
-                    confirm_req = Some(ConfirmRequest { message: format!("確定要把顯示密度改為 {} dpi 嗎？（可用「重置密度」還原）", self.density_input.trim()), job });
+            egui::ComboBox::from_id_salt("density_unit")
+                .selected_text(if self.density_unit_dp { "dp" } else { "DPI" })
+                .width(76.0)
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut self.density_unit_dp, false, "DPI");
+                    ui.selectable_value(&mut self.density_unit_dp, true, "dp");
+                });
+            ui.add(
+                egui::TextEdit::singleline(&mut self.density_input)
+                    .hint_text(if self.density_unit_dp { "dp" } else { "DPI" })
+                    .desired_width(120.0),
+            );
+            let input_value = self.density_input.trim().parse::<u32>().ok();
+            let target_dpi = if self.density_unit_dp {
+                input_value.and_then(|dp| width.and_then(|w| original_ops::dp_to_dpi(w, dp)))
+            } else {
+                input_value.filter(|dpi| *dpi > 0)
+            };
+            if ui
+                .add_enabled(target_dpi.is_some(), egui::Button::new("修改"))
+                .clicked()
+            {
+                if let Some(dpi) = target_dpi {
+                    if let Some(job) = make_shell(
+                        adb_opt.clone(),
+                        serial_opt.clone(),
+                        format!("wm density {dpi}"),
+                        ActionKind::Display,
+                        "套用顯示密度",
+                    ) {
+                        let message = if self.density_unit_dp {
+                            format!(
+                                "確定要把顯示密度換算為 {dpi} dpi（{} dp）嗎？（可用「重置密度」還原）",
+                                self.density_input.trim()
+                            )
+                        } else {
+                            format!(
+                                "確定要把顯示密度改為 {dpi} dpi 嗎？（可用「重置密度」還原）"
+                            )
+                        };
+                        confirm_req = Some(ConfirmRequest { message, job });
+                    }
                 }
             }
             if ui.button("重置密度").clicked() {
                 if let Some(job) = make_shell(adb_opt.clone(), serial_opt.clone(), "wm density reset".to_string(), ActionKind::Display, "重置顯示密度") {
                     confirm_req = Some(ConfirmRequest { message: "確定要重置顯示密度為預設值嗎？".to_string(), job });
                 }
+            }
+        });
+
+        ui.add_space(10.0);
+        ui.separator();
+        ui.label(RichText::new("按鍵模擬").strong());
+        ui.horizontal_wrapped(|ui| {
+            let can_keys = !self.input_busy;
+            for (label, cmd) in [
+                ("主页", "input keyevent 3"),
+                ("返回", "input keyevent 4"),
+                ("多任务", "input keyevent 187"),
+                ("静音", "input keyevent 164"),
+                ("音量+", "input keyevent 24"),
+                ("音量-", "input keyevent 25"),
+            ] {
+                if ui
+                    .add_enabled(can_keys, egui::Button::new(label))
+                    .clicked()
+                {
+                    if let (Some(adb), Some(serial)) =
+                        (adb_opt.clone(), serial_opt.clone())
+                    {
+                        action = Some(Job::Shell {
+                            adb,
+                            serial,
+                            cmd: cmd.to_string(),
+                            kind: ActionKind::Other,
+                            label: label.to_string(),
+                        });
+                    }
+                }
+            }
+            let lock = ui
+                .add_enabled(can_keys, egui::Button::new("锁屏"))
+                .on_hover_text("左键：电源键；右键：关机菜单（长按电源键）");
+            if lock.clicked() {
+                if let (Some(adb), Some(serial)) = (adb_opt.clone(), serial_opt.clone()) {
+                    action = Some(Job::Shell {
+                        adb,
+                        serial,
+                        cmd: "input keyevent 26".to_string(),
+                        kind: ActionKind::Other,
+                        label: "电源键".to_string(),
+                    });
+                }
+            }
+            if lock.secondary_clicked() {
+                if let (Some(adb), Some(serial)) = (adb_opt.clone(), serial_opt.clone()) {
+                    action = Some(Job::Shell {
+                        adb,
+                        serial,
+                        cmd: "input keyevent --longpress KEYCODE_POWER".to_string(),
+                        kind: ActionKind::Other,
+                        label: "关机菜单".to_string(),
+                    });
+                }
+            }
+            let shot = ui
+                .add_enabled(can_keys, egui::Button::new("截屏"))
+                .on_hover_text("左键：手机端截屏；右键：打开 Screenshots 目录");
+            if shot.clicked() {
+                if let (Some(adb), Some(serial)) = (adb_opt.clone(), serial_opt.clone()) {
+                    let filename = format!("{}.png", crate::local_time::screenshot_timestamp());
+                    action = Some(Job::PhoneScreenshot {
+                        adb,
+                        serial,
+                        filename,
+                        push_to_pc: self.settings.push_to_pc,
+                        delete_after: self.settings.push_to_pc_delete,
+                        dest_dir: self.screenshots_dir.display().to_string(),
+                    });
+                }
+            }
+            if shot.secondary_clicked() {
+                let _ = std::fs::create_dir_all(&self.screenshots_dir);
+                let _ = script_gen::open_url(&self.screenshots_dir.display().to_string());
             }
         });
 
@@ -3716,6 +3860,16 @@ impl GaojiApp {
                 let _ = save_settings(&self.settings);
             }
         });
+        let mut push_pc = self.settings.push_to_pc;
+        if ui.checkbox(&mut push_pc, "截屏同时推送到电脑（Screenshots 目录）").changed() {
+            self.settings.push_to_pc = push_pc;
+            let _ = save_settings(&self.settings);
+        }
+        let mut push_del = self.settings.push_to_pc_delete;
+        if ui.checkbox(&mut push_del, "推送后删除手机内截屏").changed() {
+            self.settings.push_to_pc_delete = push_del;
+            let _ = save_settings(&self.settings);
+        }
         let mut clear_in = self.settings.clear_input;
         if ui.checkbox(&mut clear_in, "ADB 終端執行後清空輸入").changed() {
             self.settings.clear_input = clear_in;

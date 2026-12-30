@@ -60,3 +60,17 @@ pub fn history_timestamp() -> String {
         String::new()
     }
 }
+
+/// `DateTime.Now.ToString("yyyy-MM-dd_HH-mm-ss")` used by the phone screenshot
+/// button.
+pub fn screenshot_timestamp() -> String {
+    #[cfg(windows)]
+    {
+        let (y, mo, d, h, mi, s) = local_parts();
+        format!("{y:04}-{mo:02}-{d:02}_{h:02}-{mi:02}-{s:02}")
+    }
+    #[cfg(not(windows))]
+    {
+        String::new()
+    }
+}

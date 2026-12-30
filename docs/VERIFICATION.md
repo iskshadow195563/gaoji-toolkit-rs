@@ -9,7 +9,7 @@
 cargo test --locked
 ```
 
-結果：**32 個單元測試 + 21 個整合測試全部通過（53 passed, 0 failed）**。
+結果：**33 個單元測試 + 22 個整合測試全部通過（55 passed, 0 failed）**。
 
 - 單元測試：`adb.rs` 命令建構確認不經 `cmd.exe`、CPU 頻率 kHz→MHz 換算、明確不存在的自訂 adb 路徑被拒絕、套件名稱驗證；`model.rs` 裝置／getprop／電池（忽略 Max charging voltage）／wm override／套件解析、螢幕逾時 `2147483647 ms` →「永不（系統最大值）」、未知逾時 `None`、`trim_output_tail` 多位元組中文截尾保持合法 UTF-8；`jobs.rs` 的 `RequestTracker` 世代過濾（只接受每主題最新請求、切換裝置時丟棄所有裝置主題、adb 失效時全部失效）；`ui.rs` 的 `RetryLatch`／`auto_load_needed` 失敗鎖定（手動重試或重新進入分頁才解除）與在線裝置判斷（offline／unauthorized／不存在 → 不可操作）。
 - 假 adb 整合測試（`tests/adb_integration.rs`，使用 `src/bin/fake-adb.rs`）：
@@ -90,6 +90,7 @@ SELFTEST_DEVICE: PASS
     - 軟體資訊 `dumpsys package ... | findstr version/primaryCpuAbi`；卸載鎖 SDK 25–35 transaction code 對照表與 `service call package` 雙空格命令，含查詢→確認→設定→再查流程（整合測試）。
     - 首頁無線 ADB 命令序列：`ip addr ... | findstr inet` → `adb tcpip 5555` → `adb connect <ip>`；斷開 `adb -s <serial> disconnect <serial>`（整合測試）。
     - 無級調節純函式：滑桿 0..100 × 0.04 換算（0／0.04／1／1.2／3／4x）與逾時秒數格式（60000ms→60、2147483647→2147483.647）單元測試；UI 指令為 `settings put system font_scale`、`settings put global window_animation_scale|transition_animation_scale|animator_duration_scale`，鎖屏套用 `screen_off_timeout = 秒 × 1000` 且保留確認。
+    - 顯示控制：`dp_to_dpi(1080,360)=480`、`dpi_to_dp(1080,440)=393`、`display_width_from_size("1080x2400")=1080` 單元測試；`wm density <round(width*160/dp)>`；手機截屏整合測試驗證 `/system/bin/screencap -p /sdcard/<time>.png`、`pull` 到 `Screenshots` 目錄、`rm /sdcard/<time>.png`，事件回傳「已推送 … 到Screenshots目录」。
   - **GUI 視覺驗證限制（2026-12-31 04:40 之後）**：本機桌面環境此時起所有 eframe GUI（包括未修改、先前已截圖驗證的 v0.3.1 可執行檔）都只顯示白色 client area；程式仍執行 update 與前景輪詢、無 panic，DWM composition 正常、Windows 圖形驅動重置無效。屬執行環境回歸而非本批程式造成，故本批新 UI 尚未取得可用的視覺截圖；待桌面環境恢復後需補做 Apps／無級調節／首頁的 release GUI 截圖。
 
 ## 4. 乾淨 checkout 的 CI 等效驗證

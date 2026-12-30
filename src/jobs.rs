@@ -143,6 +143,14 @@ pub enum Job {
         serial: String,
         dest: String,
     },
+    PhoneScreenshot {
+        adb: String,
+        serial: String,
+        filename: String,
+        push_to_pc: bool,
+        delete_after: bool,
+        dest_dir: String,
+    },
     Reboot {
         adb: String,
         serial: String,
@@ -246,6 +254,10 @@ pub enum Event {
         dest: String,
         result: Result<(u32, u32, Vec<u8>), String>,
     },
+    PhoneScreenshot {
+        serial: String,
+        result: Result<String, String>,
+    },
     Reboot {
         serial: String,
         result: Result<String, String>,
@@ -305,6 +317,7 @@ pub fn job_topic(job: &Job) -> &'static str {
         Job::AdbCommand { .. } => "terminal",
         Job::ExtractApk { .. } => "extract",
         Job::Screenshot { .. } => "screenshot",
+        Job::PhoneScreenshot { .. } => "phone_screenshot",
         Job::Reboot { .. } => "reboot",
         Job::Script { .. } => "script",
     }
@@ -672,6 +685,45 @@ pub async fn run_job(job: Job) -> Event {
             }
             .await;
             Event::Screenshot { serial, dest, result }
+        }
+        Job::PhoneScreenshot {
+            adb,
+            serial,
+            filename,
+            push_to_pc,
+            delete_after,
+            dest_dir,
+        } => {
+            let result = async {
+                let client = AdbClient::new(adb);
+                let remote = format!("/sdcard/{filename}");
+                client
+                    .shell_action(
+                        &serial,
+                        &format!("/system/bin/screencap -p {remote}"),
+                    )
+                    .await?;
+                let mut message = format!("已保存 {filename} 在手机存储");
+                if push_to_pc {
+                    std::fs::create_dir_all(&dest_dir)
+                        .map_err(|e| format!("無法建立 Screenshots 目錄：{e}"))?;
+                    let out = client
+                        .run(&["-s", &serial, "pull", &remote, &dest_dir], 120)
+                        .await?;
+                    if !out.ok {
+                        return Err(format!("{}{}", out.stdout, out.stderr).trim().to_string());
+                    }
+                    message = format!("已推送 {filename} 到Screenshots目录");
+                }
+                if delete_after {
+                    client
+                        .shell_action(&serial, &format!("rm {remote}"))
+                        .await?;
+                }
+                Ok(message)
+            }
+            .await;
+            Event::PhoneScreenshot { serial, result }
         }
         Job::Reboot { adb, serial, mode } => {
             let result = AdbClient::new(adb).reboot(&serial, &mode).await;
