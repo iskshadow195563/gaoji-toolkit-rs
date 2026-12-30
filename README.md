@@ -39,7 +39,8 @@ Rust 版的對應設計：
 - **截圖**：`adb exec-out screencap -p`，儲存 PNG 並在視窗內預覽。
 - **控機腳本（原版 .bat 工作流）**：以 `<exeDir>\Script\*.bat` 為單位選擇、新建、刷新與編輯；輔助視窗「腳本控制／系統控制／軟體控制／按鍵模擬／觸摸模擬」把原版命令片段插入目前游標或取代選區，支援「自動延時」1 秒區塊；「保存并运行」以 UTF-8 無 BOM、CRLF 寫回並交給 Windows `cmd.exe` 執行。片段模板逐字保留原版的尾隨空格、`choice /t`、`goto` 迴圈標籤、`input text`、`screencap`、keyevent 164、長按同點 `input swipe`，以及 `Recovery/Fastboot` 不帶 `-s` 與「显秒」誤用開關等行為。
 - **無級調節**：獨立分頁；字體縮放、視窗／過渡／程序動畫 0.04 步進滑桿（0–4x，放開即套用，无需确认）；鎖屏秒數輸入乘 1000 並二次確認。原版失效的 Window 動畫滑桿已修正並註明。
-- **設定**：自訂 `adb.exe` 路徑或自動偵測、深色／淺色模式、設定檔位置。
+- **設定**：自訂 `adb.exe` 路徑或自動偵測、深色／淺色模式、原版五組主題配色循環（首次切換由主題 1 開始）、原版 8 個預設啟動頁選項、推送目錄、截屏推送／刪除、終端清空、允許降級、設定檔位置。
+- **關於**：原版 Main 11.0.0／ADB 1.0.41／.NET 4.7／MaterialSkin2 2.3.1 版本資訊、免責聲明、永久免費宣告、版權列、七個作者連結，以及 Rust 重製版 MIT／專案資訊。
 
 ## v0.4.0 新增（1:1 復刻進行中）
 
@@ -51,6 +52,8 @@ Rust 版的對應設計：
 - 應用管理新增 Google 18 套件批次、前景套件自動填充、原生多選安裝／推送、`Log\file.txt`、操作歷史、保留資料卸載、軟體資訊、卸載鎖、版本命名 APK 提取。
 - 新增「無級調節」分頁（字體／三種動畫滑桿、鎖屏秒數）；首頁新增無線 ADB、Fastbootd。
 - 顯示頁新增 DPI／dp 密度換算、最小寬度 dp、原版按鍵模擬，以及手機端時間命名截屏（可推送至 `Screenshots`、推送後刪除、右鍵開目錄）。
+- 設定新增原版五組 Material 風格主題色循環與 8 個預設啟動頁選項（主页／软件管理／显示设置／系统界面／电池管理／无级调节／控机脚本／ADB终端）；關於頁補齊原版版本資訊、免責／永久免費／版權文案與七個可點擊作者連結。
+- 系統介面首次進入 Android>10 顯示原版警告（ShowAndroid10 一次性）；去除 WiFi x/! 完成後顯示原版提示對話框。
 - 本版仍在補齊原版 1:1 功能中；完整設定項（主題循環、CPU 間隔）、顯示控制 dp 換算／手機端截屏、應用圖示／中文名稱等尚在進行。
 
 ## v0.3.1 修正
@@ -90,7 +93,7 @@ cargo run -- --diagnose
 cargo run -- --selftest-device
 ```
 
-`cargo test` 包含 33 個單元測試與 22 個假 adb 整合測試（原版模板／片段精確字串、選區取代、ScriptStore、操作歷史、Google 18 項、前景解析、無線 ADB、安裝／推送批次、降級與 bypass 旗標、版本提取、軟體資訊、卸載鎖 service call、無級調節換算、DPI／dp 換算、手機截屏 pull/rm、命令建構、逾時、UTF-8 截尾、在線裝置判斷等）。假 adb 由 `src/bin/fake-adb.rs` 編譯，只作為測試替身，不會進入 Release 的 `gaoji-toolkit.exe`。
+`cargo test` 包含 34 個單元測試與 22 個假 adb 整合測試（原版模板／片段精確字串、選區取代、ScriptStore、操作歷史、Google 18 項、前景解析、無線 ADB、安裝／推送批次、降級與 bypass 旗標、版本提取、軟體資訊、卸載鎖 service call、無級調節換算、DPI／dp 換算、五組主題色表、手機截屏 pull/rm、命令建構、逾時、UTF-8 截尾、在線裝置判斷等）。假 adb 由 `src/bin/fake-adb.rs` 編譯，只作為測試替身，不會進入 Release 的 `gaoji-toolkit.exe`。
 
 需求：Rust 1.80+（本專案以 1.98 編譯）。Windows 上用 MSVC 或 GNU 工具鏈皆可；GitHub Actions 使用 `windows-latest` 預設 MSVC。
 

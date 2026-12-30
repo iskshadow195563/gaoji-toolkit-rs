@@ -189,6 +189,57 @@ pub fn dpi_to_dp(width: u32, dpi: u32) -> Option<u32> {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ThemePalette {
+    pub primary: [u8; 3],
+    pub dark: [u8; 3],
+    pub light: [u8; 3],
+    pub accent: [u8; 3],
+    pub cpu_text: [u8; 3],
+}
+
+/// MaterialSkin colour schemes from Main.cs 5961-6005. Values outside 1..=5
+/// fall back to the original default theme 3.
+pub fn theme_palette(theme: u8) -> ThemePalette {
+    match theme {
+        1 => ThemePalette {
+            primary: [55, 71, 79],
+            dark: [38, 50, 56],
+            light: [176, 190, 197],
+            accent: [129, 212, 250],
+            cpu_text: [39, 50, 55],
+        },
+        2 => ThemePalette {
+            primary: [0, 121, 107],
+            dark: [0, 77, 64],
+            light: [128, 203, 196],
+            accent: [255, 204, 188],
+            cpu_text: [0, 121, 107],
+        },
+        4 => ThemePalette {
+            primary: [64, 78, 231],
+            dark: [35, 27, 228],
+            light: [200, 203, 239],
+            accent: [35, 155, 37],
+            cpu_text: [231, 79, 64],
+        },
+        5 => ThemePalette {
+            primary: [166, 152, 1],
+            dark: [142, 129, 0],
+            light: [224, 185, 221],
+            accent: [34, 87, 254],
+            cpu_text: [1, 152, 165],
+        },
+        _ => ThemePalette {
+            primary: [63, 81, 181],
+            dark: [48, 63, 159],
+            light: [159, 168, 218],
+            accent: [244, 143, 177],
+            cpu_text: [62, 81, 180],
+        },
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -318,5 +369,24 @@ mod tests {
         assert_eq!(dp_to_dpi(1080, 0), None);
         assert_eq!(dpi_to_dp(1080, 440), Some(393));
         assert_eq!(dpi_to_dp(1080, 0), None);
+    }
+
+    #[test]
+    fn theme_palettes_match_the_five_original_schemes() {
+        let t1 = theme_palette(1);
+        assert_eq!(t1.primary, [55, 71, 79]);
+        assert_eq!(t1.cpu_text, [39, 50, 55]);
+        let t2 = theme_palette(2);
+        assert_eq!(t2.accent, [255, 204, 188]);
+        let t3 = theme_palette(3);
+        assert_eq!(t3.primary, [63, 81, 181]);
+        assert_eq!(t3.cpu_text, [62, 81, 180]);
+        let t4 = theme_palette(4);
+        assert_eq!(t4.light, [200, 203, 239]);
+        assert_eq!(t4.cpu_text, [231, 79, 64]);
+        let t5 = theme_palette(5);
+        assert_eq!(t5.primary, [166, 152, 1]);
+        assert_eq!(t5.accent, [34, 87, 254]);
+        assert_eq!(theme_palette(99), t3);
     }
 }

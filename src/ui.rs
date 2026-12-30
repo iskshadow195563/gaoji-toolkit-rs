@@ -28,6 +28,17 @@ const TABS: [(Tab, &str); 11] = [
     (Tab::About, "關於"),
 ];
 
+const START_TABS: [(&str, Tab); 8] = [
+    ("主页", Tab::Overview),
+    ("软件管理", Tab::Apps),
+    ("显示设置", Tab::Display),
+    ("系统界面", Tab::SystemUi),
+    ("电池管理", Tab::Battery),
+    ("无级调节", Tab::NoLevel),
+    ("控机脚本", Tab::Scripts),
+    ("ADB终端", Tab::Terminal),
+];
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Tab {
     Overview,
@@ -57,6 +68,9 @@ struct Settings {
     push_path: String,
     push_to_pc: bool,
     push_to_pc_delete: bool,
+    start_tab: String,
+    theme_num: u8,
+    show_android10: bool,
 }
 
 impl Default for Settings {
@@ -73,6 +87,9 @@ impl Default for Settings {
             push_path: "/sdcard/".to_string(),
             push_to_pc: false,
             push_to_pc_delete: false,
+            start_tab: String::new(),
+            theme_num: 3,
+            show_android10: true,
         }
     }
 }
@@ -252,6 +269,8 @@ pub struct GaojiApp {
     foreground_loading: bool,
     foreground_next: Option<Instant>,
     wireless_busy: bool,
+    theme_cycle_pos: u8,
+    android10_checked: bool,
     batch_dialog: Option<BatchDialog>,
     battery_level_input: u32,
     battery_temp_input: f32,
@@ -360,6 +379,37 @@ fn setup_fonts(ctx: &egui::Context) {
     ctx.set_fonts(fonts);
 }
 
+fn apply_app_theme(ctx: &egui::Context, dark_mode: bool, theme_num: u8) {
+    ctx.set_theme(if dark_mode {
+        egui::ThemePreference::Dark
+    } else {
+        egui::ThemePreference::Light
+    });
+    let palette = original_ops::theme_palette(theme_num);
+    let primary = Color32::from_rgb(
+        palette.primary[0],
+        palette.primary[1],
+        palette.primary[2],
+    );
+    let accent = Color32::from_rgb(
+        palette.accent[0],
+        palette.accent[1],
+        palette.accent[2],
+    );
+    let mut visuals = if dark_mode {
+        egui::Visuals::dark()
+    } else {
+        egui::Visuals::light()
+    };
+    visuals.selection.bg_fill = primary;
+    visuals.selection.stroke = egui::Stroke::new(1.0_f32, accent);
+    visuals.hyperlink_color = accent;
+    visuals.widgets.active.bg_fill = primary;
+    visuals.widgets.active.bg_stroke = egui::Stroke::new(1.0_f32, accent);
+    visuals.widgets.hovered.bg_stroke = egui::Stroke::new(1.5_f32, accent);
+    ctx.set_visuals(visuals);
+}
+
 fn kv(ui: &mut egui::Ui, key: &str, value: &str) {
     ui.label(RichText::new(key).weak());
     ui.label(value);
@@ -370,15 +420,16 @@ impl GaojiApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         setup_fonts(&cc.egui_ctx);
         let settings = load_settings();
-        let initial_tab = TABS
-            .get(settings.start_page)
-            .map(|(t, _)| *t)
-            .unwrap_or(Tab::Overview);
-        cc.egui_ctx.set_theme(if settings.dark_mode {
-            egui::ThemePreference::Dark
+        let initial_tab = if !settings.start_tab.is_empty() {
+            START_TABS
+                .iter()
+                .find(|(key, _)| *key == settings.start_tab)
+                .map(|(_, tab)| *tab)
         } else {
-            egui::ThemePreference::Light
-        });
+            TABS.get(settings.start_page).map(|(tab, _)| *tab)
+        }
+        .unwrap_or(Tab::Overview);
+        apply_app_theme(&cc.egui_ctx, settings.dark_mode, settings.theme_num);
         let (job_tx, ev_rx) = spawn_worker(&cc.egui_ctx);
         let adb_input = settings.adb_path.clone();
         let adb_resolved = resolve_adb_setting(&adb_input).ok();
@@ -464,6 +515,8 @@ impl GaojiApp {
             foreground_loading: false,
             foreground_next: None,
             wireless_busy: false,
+            theme_cycle_pos: 0,
+            android10_checked: false,
             batch_dialog: None,
             battery_level_input: 80,
             battery_temp_input: 30.0,
@@ -698,6 +751,7 @@ impl GaojiApp {
         self.foreground_loading = false;
         self.foreground_next = None;
         self.wireless_busy = false;
+        self.android10_checked = false;
         self.confirm = None;
     }
 
@@ -769,6 +823,29 @@ impl GaojiApp {
                 .saturating_duration_since(Instant::now())
                 .max(Duration::from_millis(50));
             ctx.request_repaint_after(wait);
+        }
+    }
+
+    fn maybe_show_android10_notice(&mut self) {
+        if self.tab != Tab::SystemUi || self.android10_checked {
+            return;
+        }
+        let Some(overview) = self.overview.as_ref() else {
+            return;
+        };
+        let Ok(sdk) = overview.sdk.trim().parse::<u32>() else {
+            return;
+        };
+        self.android10_checked = true;
+        if sdk > 28 && self.settings.show_android10 {
+            self.batch_dialog = Some(BatchDialog {
+                title: "警告".to_string(),
+                message: "检测到你的系统大于Android 10，部分功能可能不受支持，无需反馈！"
+                    .to_string(),
+                log_path: None,
+            });
+            self.settings.show_android10 = false;
+            let _ = save_settings(&self.settings);
         }
     }
 
@@ -1024,6 +1101,14 @@ impl GaojiApp {
                         }
                         ActionKind::SystemUi => {
                             self.set_status(format!("{label}：{msg}"));
+                            if label == "去除 WiFi 的 x 或 ！" {
+                                self.batch_dialog = Some(BatchDialog {
+                                    title: "操作完成！".to_string(),
+                                    message: "可在WiFi连接时手动开关飞行模式查看是否生效"
+                                        .to_string(),
+                                    log_path: None,
+                                });
+                            }
                             self.load_sysui();
                         }
                         ActionKind::NoLevel => {
@@ -3837,9 +3922,27 @@ impl GaojiApp {
         let mut dark = self.settings.dark_mode;
         if ui.checkbox(&mut dark, "深色模式").changed() {
             self.settings.dark_mode = dark;
-            ctx.set_theme(if dark { egui::ThemePreference::Dark } else { egui::ThemePreference::Light });
+            apply_app_theme(ctx, dark, self.settings.theme_num);
             let _ = save_settings(&self.settings);
         }
+        ui.horizontal(|ui| {
+            ui.label("主题配色");
+            ui.label(format!("主题 {}/5", self.settings.theme_num));
+            if ui.button("切换").clicked() {
+                self.theme_cycle_pos = if self.theme_cycle_pos >= 5 {
+                    1
+                } else {
+                    self.theme_cycle_pos + 1
+                };
+                let applied = self.theme_cycle_pos.min(5);
+                self.settings.theme_num = applied;
+                if self.theme_cycle_pos == 5 {
+                    self.theme_cycle_pos = 0;
+                }
+                apply_app_theme(ctx, self.settings.dark_mode, applied);
+                let _ = save_settings(&self.settings);
+            }
+        });
         let mut allow_dg = self.settings.allow_downgrade;
         if ui.checkbox(&mut allow_dg, "允許降級安裝（adb install -r -d；關閉時不加 -r）").changed() {
             self.settings.allow_downgrade = allow_dg;
@@ -3863,13 +3966,18 @@ impl GaojiApp {
         let mut push_pc = self.settings.push_to_pc;
         if ui.checkbox(&mut push_pc, "截屏同时推送到电脑（Screenshots 目录）").changed() {
             self.settings.push_to_pc = push_pc;
+            if !push_pc {
+                self.settings.push_to_pc_delete = false;
+            }
             let _ = save_settings(&self.settings);
         }
         let mut push_del = self.settings.push_to_pc_delete;
-        if ui.checkbox(&mut push_del, "推送后删除手机内截屏").changed() {
-            self.settings.push_to_pc_delete = push_del;
-            let _ = save_settings(&self.settings);
-        }
+        ui.add_enabled_ui(self.settings.push_to_pc, |ui| {
+            if ui.checkbox(&mut push_del, "推送后删除手机内截屏").changed() {
+                self.settings.push_to_pc_delete = push_del;
+                let _ = save_settings(&self.settings);
+            }
+        });
         let mut clear_in = self.settings.clear_input;
         if ui.checkbox(&mut clear_in, "ADB 終端執行後清空輸入").changed() {
             self.settings.clear_input = clear_in;
@@ -3882,18 +3990,40 @@ impl GaojiApp {
         }
         ui.horizontal(|ui| {
             ui.label("預設啟動頁");
-            let mut start = self.settings.start_page.min(TABS.len() - 1);
-            let before = start;
+            let mut start_key = if !self.settings.start_tab.is_empty() {
+                self.settings.start_tab.clone()
+            } else {
+                TABS.get(self.settings.start_page)
+                    .and_then(|(tab, _)| {
+                        START_TABS
+                            .iter()
+                            .find(|(_, t)| t == tab)
+                            .map(|(key, _)| key.to_string())
+                    })
+                    .unwrap_or_else(|| START_TABS[0].0.to_string())
+            };
+            let before = start_key.clone();
+            let selected_label = START_TABS
+                .iter()
+                .find(|(key, _)| *key == start_key)
+                .map(|(key, _)| *key)
+                .unwrap_or(START_TABS[0].0);
             egui::ComboBox::from_id_salt("start_page")
-                .selected_text(TABS[start].1)
+                .selected_text(selected_label)
                 .width(140.0)
                 .show_ui(ui, |ui| {
-                    for (i, (_, label)) in TABS.iter().enumerate() {
-                        ui.selectable_value(&mut start, i, *label);
+                    for (key, _) in START_TABS.iter() {
+                        ui.selectable_value(&mut start_key, key.to_string(), *key);
                     }
                 });
-            if start != before {
-                self.settings.start_page = start;
+            if start_key != before {
+                if let Some((_, tab)) = START_TABS.iter().find(|(key, _)| *key == start_key) {
+                    self.settings.start_tab = start_key;
+                    self.settings.start_page = TABS
+                        .iter()
+                        .position(|(candidate, _)| candidate == tab)
+                        .unwrap_or(0);
+                }
                 let _ = save_settings(&self.settings);
             }
         });
@@ -3914,27 +4044,93 @@ impl GaojiApp {
     }
 
     fn ui_about(&mut self, ui: &mut egui::Ui) {
-        ui.heading("關於");
+        egui::ScrollArea::vertical()
+            .id_salt("about_scroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                self.ui_about_inner(ui);
+            });
+    }
+
+    fn ui_about_inner(&mut self, ui: &mut egui::Ui) {
+        let mut open_url: Option<&'static str> = None;
+        ui.heading("关于");
         ui.add_space(4.0);
-        ui.label(RichText::new(format!("搞機工具箱 Rust 版 v{}", env!("CARGO_PKG_VERSION"))).size(16.0).strong());
+        ui.label(
+            RichText::new(format!("搞機工具箱 Rust 版 v{}", env!("CARGO_PKG_VERSION")))
+                .size(16.0)
+                .strong(),
+        );
         ui.label("以 Rust 重新實作的 Android ADB 桌面工具，原始 VB.NET WinForms 版本為 CzJam／Jamcz.com 的「搞机工具箱 v11.0.0」。");
-        ui.label("本專案為獨立重寫，不包含原版的執行檔、資源或 adb 二進位檔；使用系統或設定指定的 adb.exe。");
+
+        egui::Frame::group(ui.style()).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(RichText::new("原版版本資訊").strong());
+            egui::Grid::new("about_versions")
+                .num_columns(2)
+                .spacing([24.0, 4.0])
+                .striped(true)
+                .show(ui, |ui| {
+                    kv(ui, "Main", "11.0.0");
+                    kv(ui, "ADB", "1.0.41(35.0.2-12147458)");
+                    kv(ui, ".NET", "4.7");
+                    kv(ui, "MaterialSkin2", "2.3.1");
+                });
+        });
+
         ui.add_space(8.0);
+        egui::Frame::group(ui.style()).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(RichText::new("免责声明").strong());
+            ui.label("本工具为全安卓通用软件。使用本工具则代表您有一定玩机知识储备。\n若盲目操作导致无法开机或丢失数据则后果自负，作者不承担任何责任！");
+            ui.add_space(4.0);
+            ui.label("本工具永久免费。如果您通过购买获得，请立即申请退款并差评!");
+            ui.label("© 2017 - 2025 @CzJam. All Rights Reserved");
+        });
+
+        ui.add_space(8.0);
+        ui.label(RichText::new("开发者連結").strong());
+        ui.horizontal_wrapped(|ui| {
+            for (label, url) in [
+                ("小红书@晨钟酱", "https://www.xiaohongshu.com/user/profile/65128621000000002402e53f"),
+                ("B站@晨钟酱Official", "https://space.bilibili.com/251013709"),
+                ("酷安@晨钟酱", "http://www.coolapk.com/u/630380"),
+                ("抖音@晨钟酱", "https://www.douyin.com/user/MS4wLjABAAAA53ZDX2EZzNKbvqMlHq6kEPwqr7WBTrfLhvCv3gL4w8A"),
+                ("jamcz.com", "https://www.jamcz.com/"),
+                ("Github@CzJam", "https://github.com/CzJam"),
+                ("微博@晨钟酱CzJam", "https://weibo.com/u/7439705682"),
+            ] {
+                if ui.link(label).clicked() {
+                    open_url = Some(url);
+                }
+            }
+        });
+
+        ui.add_space(8.0);
+        ui.separator();
+        ui.label(RichText::new("關於本 Rust 重製版").strong());
+        ui.label("本專案為獨立重寫，不包含原版的執行檔、資源或 adb 二進位檔；使用系統或設定指定的 adb.exe。");
         ui.label("授權：MIT");
-        ui.label("專案首頁：https://github.com/iskshadow195563/gaoji-toolkit-rs");
+        if ui.link("專案首頁：https://github.com/iskshadow195563/gaoji-toolkit-rs").clicked() {
+            open_url = Some("https://github.com/iskshadow195563/gaoji-toolkit-rs");
+        }
         ui.add_space(8.0);
         ui.separator();
         ui.label(RichText::new("功能").strong());
-        ui.label("• 裝置資訊概覽與多裝置切換");
+        ui.label("• 裝置資訊概覽與多裝置切換、無線 ADB、Fastbootd");
         ui.label("• CPU 各核心目前頻率（按需讀取）與可用頻率表（點擊核心）");
         ui.label("• 應用程式管理：Google 18 套件批次、前景套件自動填充、保留資料卸載、軟體資訊、卸載鎖、多選安裝／推送、操作記錄");
-        ui.label("• 顯示設定：解析度、密度、字體縮放、動畫縮放、螢幕逾時");
+        ui.label("• 顯示設定：解析度、DPI／dp 密度換算、原版按鍵、手機端截屏、字體縮放、動畫縮放、螢幕逾時");
         ui.label("• 無級調節：字體與動畫 0.04 步進滑桿、鎖屏秒數");
-        ui.label("• 電池資訊與模擬設定（可還原）");
-        ui.label("• 截圖（exec-out screencap -p）與預覽");
+        ui.label("• 電池資訊與模擬設定（可還原）、CSV 自動統計");
+        ui.label("• 系統介面：圖示黑名單、顯秒、沉浸、快捷圖示數量、圓角邊距");
         ui.label("• ADB 終端：可執行完整 adb 主機命令與 shell 指令");
         ui.label("• 控機腳本：Script\\*.bat 編輯、原版片段生成器與 cmd.exe 執行");
-        ui.label("• 快速重啟：系統／Bootloader／Fastbootd／Recovery／EDL／關機、無線 ADB");
+        ui.label("• 快速重啟：系統／Bootloader／Fastbootd／Recovery／EDL／關機");
+
+        if let Some(url) = open_url {
+            let _ = script_gen::open_url(url);
+        }
     }
 }
 
@@ -3982,6 +4178,7 @@ impl eframe::App for GaojiApp {
         self.maybe_load_tab();
         self.top_panel(ctx);
         self.nav_panel(ctx);
+        self.maybe_show_android10_notice();
         self.central_panel(ctx);
         self.script_helper_windows(ctx);
         self.batch_dialog_window(ctx);
