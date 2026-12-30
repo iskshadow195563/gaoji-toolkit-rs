@@ -55,6 +55,7 @@ Rust 版的對應設計：
 - 設定新增原版五組 Material 風格主題色循環與 8 個預設啟動頁選項（主页／软件管理／显示设置／系统界面／电池管理／无级调节／控机脚本／ADB终端）；關於頁補齊原版版本資訊、免責／永久免費／版權文案與七個可點擊作者連結。
 - 系統介面首次進入 Android>10 顯示原版警告（ShowAndroid10 一次性）；去除 WiFi x/! 完成後顯示原版提示對話框。
 - 應用管理的「卸载」按鈕改為原版分流：`pm list package -3`／`-s` 判斷第三方／系統／不存在；系統套件顯示三個原版警告，完全同意後才執行 `pm uninstall -k --user 0`，第三方用 `adb uninstall`。
+- 分頁恢復為原版 10 頁順序（設備概覽、應用管理、顯示與系統、系統介面、電池、無級調節、控机脚本、ADB 終端、設定、關於）；Rust 額外的 `exec-out` 截圖預覽移到顯示控制內的「進階截圖預覽」視窗，不再佔用原版分頁。
 - 本版仍在補齊原版 1:1 功能中；完整設定項（主題循環、CPU 間隔）、顯示控制 dp 換算／手機端截屏、應用圖示／中文名稱等尚在進行。
 
 ## v0.3.1 修正
@@ -94,7 +95,7 @@ cargo run -- --diagnose
 cargo run -- --selftest-device
 ```
 
-`cargo test` 包含 34 個單元測試與 23 個假 adb 整合測試（原版模板／片段精確字串、選區取代、ScriptStore、操作歷史、Google 18 項、前景解析、無線 ADB、安裝／推送批次、降級與 bypass 旗標、版本提取、軟體資訊、卸載鎖 service call、智能卸載分流、無級調節換算、DPI／dp 換算、五組主題色表、手機截屏 pull/rm、命令建構、逾時、UTF-8 截尾、在線裝置判斷等）。假 adb 由 `src/bin/fake-adb.rs` 編譯，只作為測試替身，不會進入 Release 的 `gaoji-toolkit.exe`。
+`cargo test` 包含 35 個單元測試與 23 個假 adb 整合測試（原版模板／片段精確字串、選區取代、ScriptStore、操作歷史、Google 18 項、前景解析、無線 ADB、安裝／推送批次、降級與 bypass 旗標、版本提取、軟體資訊、卸載鎖 service call、智能卸載分流、無級調節換算、DPI／dp 換算、五組主題色表、原版 10 分頁順序、手機截屏 pull/rm、命令建構、逾時、UTF-8 截尾、在線裝置判斷等）。假 adb 由 `src/bin/fake-adb.rs` 編譯，只作為測試替身，不會進入 Release 的 `gaoji-toolkit.exe`。
 
 需求：Rust 1.80+（本專案以 1.98 編譯）。Windows 上用 MSVC 或 GNU 工具鏈皆可；GitHub Actions 使用 `windows-latest` 預設 MSVC。
 

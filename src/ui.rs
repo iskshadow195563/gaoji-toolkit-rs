@@ -17,7 +17,7 @@ use std::path::PathBuf;
 use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant};
 
-const TABS: [(Tab, &str); 11] = [
+const TABS: [(Tab, &str); 10] = [
     (Tab::Overview, "設備概覽"),
     (Tab::Apps, "應用管理"),
     (Tab::Display, "顯示與系統"),
@@ -25,7 +25,6 @@ const TABS: [(Tab, &str); 11] = [
     (Tab::Battery, "電池"),
     (Tab::NoLevel, "無級調節"),
     (Tab::Scripts, "控机脚本"),
-    (Tab::Screenshot, "截圖"),
     (Tab::Terminal, "ADB 終端"),
     (Tab::Settings, "設定"),
     (Tab::About, "關於"),
@@ -51,7 +50,6 @@ enum Tab {
     Battery,
     NoLevel,
     Scripts,
-    Screenshot,
     Terminal,
     Settings,
     About,
@@ -282,6 +280,7 @@ pub struct GaojiApp {
     android10_checked: bool,
     batch_dialog: Option<BatchDialog>,
     system_uninstall: Option<SystemUninstallFlow>,
+    show_screenshot_window: bool,
     battery_level_input: u32,
     battery_temp_input: f32,
     battery_stats_active: bool,
@@ -529,6 +528,7 @@ impl GaojiApp {
             android10_checked: false,
             batch_dialog: None,
             system_uninstall: None,
+            show_screenshot_window: false,
             battery_level_input: 80,
             battery_temp_input: 30.0,
             battery_stats_active: false,
@@ -768,6 +768,7 @@ impl GaojiApp {
         self.confirm = None;
         self.batch_dialog = None;
         self.system_uninstall = None;
+        self.show_screenshot_window = false;
     }
 
     fn tick_battery_stats(&mut self, ctx: &egui::Context) {
@@ -1594,7 +1595,6 @@ impl GaojiApp {
             Tab::Battery => self.ui_battery(ui),
             Tab::NoLevel => self.ui_nolevel(ui),
             Tab::Scripts => self.ui_scripts(ui),
-            Tab::Screenshot => self.ui_screenshot(ui),
             Tab::Terminal => self.ui_terminal(ui),
             Tab::Settings => self.ui_settings(ctx, ui),
             Tab::About => self.ui_about(ui),
@@ -2496,6 +2496,13 @@ impl GaojiApp {
             if shot.secondary_clicked() {
                 let _ = std::fs::create_dir_all(&self.screenshots_dir);
                 let _ = script_gen::open_url(&self.screenshots_dir.display().to_string());
+            }
+            if ui
+                .add_enabled(can_keys, egui::Button::new("進階截圖預覽"))
+                .on_hover_text("Rust 額外功能：以 adb exec-out 擷取並在視窗內預覽 PNG")
+                .clicked()
+            {
+                self.show_screenshot_window = true;
             }
         });
 
@@ -3445,6 +3452,22 @@ impl GaojiApp {
         }
     }
 
+    fn screenshot_window(&mut self, ctx: &egui::Context) {
+        if !self.show_screenshot_window {
+            return;
+        }
+        let mut open = self.show_screenshot_window;
+        egui::Window::new("截圖預覽（Rust 額外功能）")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(true)
+            .default_width(760.0)
+            .show(ctx, |ui| {
+                self.ui_screenshot(ui);
+            });
+        self.show_screenshot_window = open;
+    }
+
     fn batch_dialog_window(&mut self, ctx: &egui::Context) {
         let Some(dialog) = self.batch_dialog.clone() else {
             return;
@@ -4366,6 +4389,7 @@ impl eframe::App for GaojiApp {
         self.script_helper_windows(ctx);
         self.batch_dialog_window(ctx);
         self.uninstall_warning_window(ctx);
+        self.screenshot_window(ctx);
         self.status_panel(ctx);
         self.confirm_dialog(ctx);
         if self.pending > 0 {
@@ -4420,5 +4444,28 @@ mod tests {
         assert!(!selected_is_online(&devices, Some("UNAUTH1")));
         assert!(!selected_is_online(&devices, Some("MISSING")));
         assert!(!selected_is_online(&devices, None));
+    }
+
+    #[test]
+    fn tabs_match_original_ten_page_order() {
+        assert_eq!(
+            TABS,
+            [
+                (Tab::Overview, "設備概覽"),
+                (Tab::Apps, "應用管理"),
+                (Tab::Display, "顯示與系統"),
+                (Tab::SystemUi, "系統介面"),
+                (Tab::Battery, "電池"),
+                (Tab::NoLevel, "無級調節"),
+                (Tab::Scripts, "控机脚本"),
+                (Tab::Terminal, "ADB 終端"),
+                (Tab::Settings, "設定"),
+                (Tab::About, "關於"),
+            ]
+        );
+        for (key, tab) in START_TABS {
+            let index = TABS.iter().position(|(candidate, _)| *candidate == tab).unwrap();
+            assert!(index < 8, "{key} should map to one of the first 8 original pages");
+        }
     }
 }
