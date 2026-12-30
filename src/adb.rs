@@ -1,0 +1,333 @@
+use crate::model::*;
+use std::path::PathBuf;
+use std::process::Stdio;
+use std::time::Duration;
+use tokio::process::Command;
+
+#[derive(Clone, Debug)]
+pub struct RawOutput {
+    pub ok: bool,
+    pub code: Option<i32>,
+    pub stdout: String,
+    pub stderr: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct BytesOutput {
+    pub ok: bool,
+    pub bytes: Vec<u8>,
+    pub stderr: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct AdbClient {
+    pub path: String,
+}
+
+fn build_command(adb_path: &str, args: &[&str]) -> Command {
+    let mut cmd = Command::new(adb_path);
+    cmd.args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    #[cfg(windows)]
+    {
+        // CREATE_NO_WINDOW: never flash a console window when invoked from a GUI app.
+        // We still execute the real adb.exe directly; cmd.exe is NOT involved.
+        cmd.creation_flags(0x0800_0000);
+    }
+    cmd
+}
+
+fn clean(s: &str) -> String {
+    s.trim_end_matches(['\r', '\n']).to_string()
+}
+
+fn failure_text(out: &RawOutput) -> String {
+    let e = out.stderr.trim();
+    if !e.is_empty() {
+        e.to_string()
+    } else {
+        let o = out.stdout.trim();
+        if !o.is_empty() {
+            o.to_string()
+        } else {
+            format!("adb 退出碼 {:?}", out.code)
+        }
+    }
+}
+
+impl AdbClient {
+    pub fn new(path: impl Into<String>) -> Self {
+        Self { path: path.into() }
+    }
+
+    pub async fn run(&self, args: &[&str], timeout_secs: u64) -> Result<RawOutput, String> {
+        let mut cmd = build_command(&self.path, args);
+        let fut = cmd.output();
+        match tokio::time::timeout(Duration::from_secs(timeout_secs), fut).await {
+            Ok(Ok(o)) => Ok(RawOutput {
+                ok: o.status.success(),
+                code: o.status.code(),
+                stdout: String::from_utf8_lossy(&o.stdout).to_string(),
+                stderr: String::from_utf8_lossy(&o.stderr).to_string(),
+            }),
+            Ok(Err(e)) => Err(format!("無法執行 adb（{}）：{e}", self.path)),
+            Err(_) => Err(format!("adb 命令逾時（>{timeout_secs}s）")),
+        }
+    }
+
+    pub async fn run_bytes(&self, args: &[&str], timeout_secs: u64) -> Result<BytesOutput, String> {
+        let mut cmd = build_command(&self.path, args);
+        let fut = cmd.output();
+        match tokio::time::timeout(Duration::from_secs(timeout_secs), fut).await {
+            Ok(Ok(o)) => Ok(BytesOutput {
+                ok: o.status.success(),
+                bytes: o.stdout,
+                stderr: String::from_utf8_lossy(&o.stderr).to_string(),
+            }),
+            Ok(Err(e)) => Err(format!("無法執行 adb（{}）：{e}", self.path)),
+            Err(_) => Err(format!("adb 命令逾時（>{timeout_secs}s）")),
+        }
+    }
+
+    pub async fn shell(&self, serial: &str, cmd: &str, timeout_secs: u64) -> Result<String, String> {
+        let args = ["-s", serial, "shell", cmd];
+        let out = self.run(&args, timeout_secs).await?;
+        if out.ok {
+            Ok(clean(&out.stdout))
+        } else {
+            Err(failure_text(&out))
+        }
+    }
+
+    pub async fn devices(&self) -> Result<Vec<Device>, String> {
+        let out = self.run(&["devices", "-l"], 10).await?;
+        if !out.ok {
+            return Err(failure_text(&out));
+        }
+        Ok(parse_devices(&out.stdout))
+    }
+
+    /// Fetch the whole overview with 4 direct adb.exe processes running concurrently.
+    /// No cmd.exe wrapper, no shared adb shell session, no UI-thread blocking.
+    pub async fn overview(&self, serial: &str) -> Result<DeviceOverview, String> {
+        let (props, size, density, battery) = tokio::try_join!(
+            self.shell(serial, "getprop", 20),
+            self.shell(serial, "wm size", 15),
+            self.shell(serial, "wm density", 15),
+            self.shell(serial, "dumpsys battery", 20),
+        )?;
+        let props = parse_getprop(&props);
+        let battery = parse_battery(&battery);
+        Ok(build_overview(&props, &size, &density, battery, serial))
+    }
+
+    pub async fn display_state(&self, serial: &str) -> Result<DisplayState, String> {
+        let (size, density, font, win, trans, anim, timeout) = tokio::try_join!(
+            self.shell(serial, "wm size", 15),
+            self.shell(serial, "wm density", 15),
+            self.shell(serial, "settings get system font_scale", 15),
+            self.shell(serial, "settings get global window_animation_scale", 15),
+            self.shell(serial, "settings get global transition_animation_scale", 15),
+            self.shell(serial, "settings get global animator_duration_scale", 15),
+            self.shell(serial, "settings get system screen_off_timeout", 15),
+        )?;
+        Ok(DisplayState {
+            wm_size: parse_display_size(&size),
+            wm_density: parse_density(&density),
+            font_scale: parse_float(&font).unwrap_or(1.0),
+            window_scale: parse_float(&win).unwrap_or(1.0),
+            transition_scale: parse_float(&trans).unwrap_or(1.0),
+            animator_scale: parse_float(&anim).unwrap_or(1.0),
+            screen_timeout_ms: timeout.trim().parse().unwrap_or(0),
+        })
+    }
+
+    pub async fn packages(&self, serial: &str, filter: PackageFilter) -> Result<Vec<String>, String> {
+        let out = self.shell(serial, filter.command(), 40).await?;
+        let mut v = parse_packages(&out);
+        v.sort();
+        v.dedup();
+        Ok(v)
+    }
+
+    pub async fn shell_action(&self, serial: &str, cmd: &str) -> Result<String, String> {
+        let args = ["-s", serial, "shell", cmd];
+        let out = self.run(&args, 40).await?;
+        let text = format!("{}{}", out.stdout, out.stderr);
+        if out.ok {
+            Ok(text.trim().to_string())
+        } else {
+            Err(format!("命令失敗（{:?}）：{}", out.code, text.trim()))
+        }
+    }
+
+    pub async fn install_apk(&self, serial: &str, path: &str) -> Result<String, String> {
+        let args = ["-s", serial, "install", "-r", path];
+        let out = self.run(&args, 240).await?;
+        let text = format!("{}{}", out.stdout, out.stderr);
+        if out.ok && text.contains("Success") {
+            Ok("安裝成功".to_string())
+        } else {
+            Err(text.trim().to_string())
+        }
+    }
+
+    pub async fn extract_apk(&self, serial: &str, pkg: &str, dest: &str) -> Result<String, String> {
+        if !is_valid_package_name(pkg) {
+            return Err("套件名稱不合法".to_string());
+        }
+        let pm = self.shell(serial, &format!("pm path {pkg}"), 20).await?;
+        let remote = pm
+            .lines()
+            .find_map(|l| l.trim().strip_prefix("package:"))
+            .map(|s| s.trim().to_string())
+            .ok_or_else(|| format!("找不到 {pkg} 的 APK 路徑：{}", pm.trim()))?;
+        if !remote.starts_with('/') || remote.contains('\n') {
+            return Err(format!("裝置回傳的 APK 路徑不合法：{remote}"));
+        }
+        if let Some(parent) = std::path::Path::new(dest).parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent).map_err(|e| format!("無法建立目錄：{e}"))?;
+            }
+        }
+        let args = ["-s", serial, "pull", remote.as_str(), dest];
+        let out = self.run(&args, 180).await?;
+        let text = format!("{}{}", out.stdout, out.stderr);
+        if out.ok {
+            Ok(format!("已提取到 {dest}"))
+        } else {
+            Err(text.trim().to_string())
+        }
+    }
+
+    pub async fn screenshot_png(&self, serial: &str) -> Result<Vec<u8>, String> {
+        let args = ["-s", serial, "exec-out", "screencap", "-p"];
+        let out = self.run_bytes(&args, 30).await?;
+        if !out.ok {
+            return Err(if out.stderr.trim().is_empty() {
+                "screencap 失敗".to_string()
+            } else {
+                out.stderr.trim().to_string()
+            });
+        }
+        if !out.bytes.starts_with(&[0x89, b'P', b'N', b'G']) {
+            return Err("裝置回傳的不是 PNG 資料".to_string());
+        }
+        Ok(out.bytes)
+    }
+
+    pub async fn reboot(&self, serial: &str, mode: &str) -> Result<String, String> {
+        let mut args: Vec<&str> = vec!["-s", serial, "reboot"];
+        if !mode.is_empty() {
+            args.push(mode);
+        }
+        let out = self.run(&args, 20).await?;
+        if out.ok {
+            Ok(format!("已送出重啟指令（{}）", if mode.is_empty() { "system" } else { mode }))
+        } else {
+            Err(failure_text(&out))
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PackageFilter {
+    All,
+    User,
+    System,
+    Disabled,
+}
+
+impl PackageFilter {
+    pub fn label(self) -> &'static str {
+        match self {
+            PackageFilter::All => "全部套件",
+            PackageFilter::User => "第三方",
+            PackageFilter::System => "系統",
+            PackageFilter::Disabled => "已停用",
+        }
+    }
+
+    pub fn command(self) -> &'static str {
+        match self {
+            PackageFilter::All => "pm list packages",
+            PackageFilter::User => "pm list packages -3",
+            PackageFilter::System => "pm list packages -s",
+            PackageFilter::Disabled => "pm list packages -d",
+        }
+    }
+}
+
+/// Find a real adb.exe. Never falls back to a .cmd/.bat wrapper (that would reintroduce cmd.exe).
+pub fn detect_adb(custom: &str) -> Option<String> {
+    let custom = custom.trim();
+    if !custom.is_empty() {
+        let p = PathBuf::from(custom);
+        if p.is_file() {
+            return Some(p.display().to_string());
+        }
+        let p2 = p.join("adb.exe");
+        if p2.is_file() {
+            return Some(p2.display().to_string());
+        }
+    }
+
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            candidates.push(dir.join("adb.exe"));
+            candidates.push(dir.join("platform-tools").join("adb.exe"));
+        }
+    }
+    for var in ["ANDROID_HOME", "ANDROID_SDK_ROOT"] {
+        if let Ok(sdk) = std::env::var(var) {
+            candidates.push(PathBuf::from(sdk).join("platform-tools").join("adb.exe"));
+        }
+    }
+    if let Ok(local) = std::env::var("LOCALAPPDATA") {
+        candidates.push(
+            PathBuf::from(local)
+                .join("Android")
+                .join("Sdk")
+                .join("platform-tools")
+                .join("adb.exe"),
+        );
+    }
+    if let Some(path) = std::env::var_os("PATH") {
+        for d in std::env::split_paths(&path) {
+            candidates.push(d.join("adb.exe"));
+            candidates.push(d.join("adb").join("adb.exe"));
+        }
+    }
+    for c in candidates {
+        if c.is_file() {
+            return Some(c.display().to_string());
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn command_invokes_adb_directly_without_cmd_exe() {
+        let cmd = build_command("C:/Android/platform-tools/adb.exe", &["-s", "SERIAL", "shell", "getprop"]);
+        let std_cmd = cmd.as_std();
+        assert_eq!(std_cmd.get_program().to_string_lossy(), "C:/Android/platform-tools/adb.exe");
+        let args: Vec<String> = std_cmd.get_args().map(|a| a.to_string_lossy().to_string()).collect();
+        assert_eq!(args, vec!["-s", "SERIAL", "shell", "getprop"]);
+        assert!(!args.iter().any(|a| a == "cmd.exe" || a.eq_ignore_ascii_case("/c")));
+    }
+
+    #[test]
+    fn package_filter_commands_are_exact() {
+        assert_eq!(PackageFilter::User.command(), "pm list packages -3");
+        assert_eq!(PackageFilter::System.command(), "pm list packages -s");
+        assert_eq!(PackageFilter::Disabled.command(), "pm list packages -d");
+    }
+}

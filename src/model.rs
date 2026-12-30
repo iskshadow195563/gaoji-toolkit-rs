@@ -1,0 +1,325 @@
+use std::collections::HashMap;
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Device {
+    pub serial: String,
+    pub state: String,
+    pub model: Option<String>,
+    pub product: Option<String>,
+    pub device: Option<String>,
+    pub transport_id: Option<String>,
+}
+
+impl Device {
+    pub fn is_online(&self) -> bool {
+        self.state == "device"
+    }
+
+    pub fn display_model(&self) -> String {
+        self.model.clone().unwrap_or_else(|| "Android".to_string())
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct BatteryInfo {
+    pub level: Option<u32>,
+    pub temperature_c: Option<f32>,
+    pub voltage_v: Option<f32>,
+    pub status_code: Option<u32>,
+    pub ac: bool,
+    pub usb: bool,
+    pub wireless: bool,
+}
+
+impl BatteryInfo {
+    pub fn status_text(&self) -> String {
+        match self.status_code {
+            Some(2) => "充電中".to_string(),
+            Some(3) => "放電中".to_string(),
+            Some(4) => "未充電".to_string(),
+            Some(5) => "已充滿".to_string(),
+            Some(_) => "未知".to_string(),
+            None => "未知".to_string(),
+        }
+    }
+
+    pub fn power_text(&self) -> String {
+        let mut v = Vec::new();
+        if self.ac {
+            v.push("AC");
+        }
+        if self.usb {
+            v.push("USB");
+        }
+        if self.wireless {
+            v.push("無線");
+        }
+        if v.is_empty() {
+            "電池".to_string()
+        } else {
+            v.join(" / ")
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct DeviceOverview {
+    pub brand: String,
+    pub model: String,
+    pub android: String,
+    pub sdk: String,
+    pub abi: String,
+    pub soc: String,
+    pub build_id: String,
+    pub fingerprint: String,
+    pub serial: String,
+    pub wm_size: String,
+    pub wm_density: String,
+    pub battery: BatteryInfo,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct DisplayState {
+    pub wm_size: String,
+    pub wm_density: String,
+    pub font_scale: f32,
+    pub window_scale: f32,
+    pub transition_scale: f32,
+    pub animator_scale: f32,
+    pub screen_timeout_ms: u32,
+}
+
+pub fn parse_devices(text: &str) -> Vec<Device> {
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with("List of devices") || line.starts_with('*') {
+            continue;
+        }
+        let parts: Vec<&str> = line.split_whitespace().collect();
+        if parts.len() < 2 {
+            continue;
+        }
+        let mut dev = Device {
+            serial: parts[0].to_string(),
+            state: parts[1].to_string(),
+            model: None,
+            product: None,
+            device: None,
+            transport_id: None,
+        };
+        for tok in &parts[2..] {
+            if let Some((k, v)) = tok.split_once(':') {
+                match k {
+                    "model" => dev.model = Some(v.replace('_', " ")),
+                    "product" => dev.product = Some(v.to_string()),
+                    "device" => dev.device = Some(v.to_string()),
+                    "transport_id" => dev.transport_id = Some(v.to_string()),
+                    _ => {}
+                }
+            }
+        }
+        out.push(dev);
+    }
+    out
+}
+
+pub fn parse_getprop(text: &str) -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    for line in text.lines() {
+        let line = line.trim();
+        let Some(rest) = line.strip_prefix('[') else { continue };
+        let Some(pos) = rest.find("]: [") else { continue };
+        let key = &rest[..pos];
+        let tail = &rest[pos + 4..];
+        let value = tail.strip_suffix(']').unwrap_or(tail);
+        map.insert(key.to_string(), value.to_string());
+    }
+    map
+}
+
+pub fn parse_display_size(text: &str) -> String {
+    let mut physical: Option<String> = None;
+    let mut override_size: Option<String> = None;
+    for line in text.lines() {
+        let l = line.trim();
+        if let Some(v) = l.strip_prefix("Override size:") {
+            override_size = Some(v.trim().to_string());
+        } else if let Some(v) = l.strip_prefix("Physical size:") {
+            physical = Some(v.trim().to_string());
+        }
+    }
+    override_size
+        .or(physical)
+        .unwrap_or_else(|| text.trim().to_string())
+}
+
+pub fn parse_density(text: &str) -> String {
+    let mut physical: Option<String> = None;
+    let mut override_density: Option<String> = None;
+    for line in text.lines() {
+        let l = line.trim();
+        if let Some(v) = l.strip_prefix("Override density:") {
+            override_density = Some(v.trim().to_string());
+        } else if let Some(v) = l.strip_prefix("Physical density:") {
+            physical = Some(v.trim().to_string());
+        }
+    }
+    override_density
+        .or(physical)
+        .unwrap_or_else(|| text.trim().to_string())
+}
+
+pub fn parse_battery(text: &str) -> BatteryInfo {
+    let mut b = BatteryInfo::default();
+    for line in text.lines() {
+        let l = line.trim();
+        let Some((k, v)) = l.split_once(':') else { continue };
+        let (k, v) = (k.trim(), v.trim());
+        match k {
+            "level" => b.level = v.parse().ok(),
+            "temperature" => b.temperature_c = v.parse::<f32>().ok().map(|t| t / 10.0),
+            "voltage" => b.voltage_v = v.parse::<f32>().ok().map(|v| v / 1000.0),
+            "status" => b.status_code = v.parse().ok(),
+            "AC powered" => b.ac = v.eq_ignore_ascii_case("true"),
+            "USB powered" => b.usb = v.eq_ignore_ascii_case("true"),
+            "Wireless powered" => b.wireless = v.eq_ignore_ascii_case("true"),
+            _ => {}
+        }
+    }
+    b
+}
+
+pub fn parse_packages(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let l = line.trim();
+        if let Some(p) = l.strip_prefix("package:") {
+            let p = p.trim();
+            if !p.is_empty() {
+                out.push(p.to_string());
+            }
+        }
+    }
+    out
+}
+
+pub fn parse_float(text: &str) -> Option<f32> {
+    text.trim().parse::<f32>().ok()
+}
+
+pub fn build_overview(
+    props: &HashMap<String, String>,
+    wm_size_out: &str,
+    wm_density_out: &str,
+    battery: BatteryInfo,
+    fallback_serial: &str,
+) -> DeviceOverview {
+    let get = |k: &str| props.get(k).cloned().unwrap_or_default();
+    let model = {
+        let m = get("ro.product.marketname");
+        if m.is_empty() {
+            get("ro.product.model")
+        } else {
+            m
+        }
+    };
+    let soc = ["ro.soc.model", "ro.board.platform", "ro.hardware"]
+        .iter()
+        .map(|k| get(k))
+        .find(|v| !v.is_empty())
+        .unwrap_or_default();
+    let serial = {
+        let s = get("ro.serialno");
+        let s2 = get("ro.boot.serialno");
+        if !s.is_empty() {
+            s
+        } else if !s2.is_empty() {
+            s2
+        } else {
+            fallback_serial.to_string()
+        }
+    };
+    DeviceOverview {
+        brand: get("ro.product.brand"),
+        model,
+        android: get("ro.build.version.release"),
+        sdk: get("ro.build.version.sdk"),
+        abi: get("ro.product.cpu.abi"),
+        soc,
+        build_id: get("ro.build.display.id"),
+        fingerprint: get("ro.build.fingerprint"),
+        serial,
+        wm_size: parse_display_size(wm_size_out),
+        wm_density: parse_density(wm_density_out),
+        battery,
+    }
+}
+
+pub fn is_valid_package_name(pkg: &str) -> bool {
+    !pkg.is_empty()
+        && pkg.len() <= 200
+        && pkg.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '_')
+        && !pkg.starts_with('.')
+        && !pkg.contains("..")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn devices_are_parsed_with_attributes() {
+        let text = "List of devices attached\r\nirytbygmtgwk999p       device product:chopin model:M2104K10AC device:chopin transport_id:5\r\nemulator-5554\toffline\r\n\r\n";
+        let devs = parse_devices(text);
+        assert_eq!(devs.len(), 2);
+        assert_eq!(devs[0].serial, "irytbygmtgwk999p");
+        assert_eq!(devs[0].state, "device");
+        assert_eq!(devs[0].model.as_deref(), Some("M2104K10AC"));
+        assert_eq!(devs[0].product.as_deref(), Some("chopin"));
+        assert_eq!(devs[0].transport_id.as_deref(), Some("5"));
+        assert!(devs[0].is_online());
+        assert!(!devs[1].is_online());
+    }
+
+    #[test]
+    fn getprop_parser_handles_values_with_brackets() {
+        let text = "[ro.product.brand]: [Redmi]\n[ro.product.model]: [M2104K10AC]\n[ro.build.fingerprint]: [Redmi/chopin/chopin:13/TP1A.220624.014/V14.0.8.0.TKHCNXM:user/release-keys]\n";
+        let p = parse_getprop(text);
+        assert_eq!(p.get("ro.product.brand").map(String::as_str), Some("Redmi"));
+        assert_eq!(p.get("ro.product.model").map(String::as_str), Some("M2104K10AC"));
+        assert!(p.get("ro.build.fingerprint").unwrap().contains("chopin"));
+    }
+
+    #[test]
+    fn battery_parser_ignores_max_charging_voltage() {
+        let text = "Current Battery Service state:\n  AC powered: false\n  USB powered: true\n  status: 2\n  health: 2\n  present: true\n  level: 87\n  scale: 100\n  voltage: 4321\n  temperature: 300\n  Max charging voltage: 9000\n";
+        let b = parse_battery(text);
+        assert_eq!(b.level, Some(87));
+        assert_eq!(b.voltage_v, Some(4.321));
+        assert_eq!(b.temperature_c, Some(30.0));
+        assert_eq!(b.status_code, Some(2));
+        assert!(b.usb);
+        assert!(!b.ac);
+        assert_eq!(b.status_text(), "充電中");
+    }
+
+    #[test]
+    fn wm_override_wins() {
+        let size = "Physical size: 1080x2400\nOverride size: 720x1600\n";
+        assert_eq!(parse_display_size(size), "720x1600");
+        let density = "Physical density: 440\nOverride density: 320\n";
+        assert_eq!(parse_density(density), "320");
+        assert_eq!(parse_display_size("Physical size: 1080x2400\n"), "1080x2400");
+    }
+
+    #[test]
+    fn packages_are_extracted_and_validated() {
+        let text = "package:com.android.settings\npackage:com.example.app\n";
+        let v = parse_packages(text);
+        assert_eq!(v, vec!["com.android.settings", "com.example.app"]);
+        assert!(is_valid_package_name("com.example.app"));
+        assert!(!is_valid_package_name("com.example; rm -rf /"));
+        assert!(!is_valid_package_name(""));
+    }
+}
