@@ -85,7 +85,7 @@ cargo test --locked
 cargo build --release --locked
 ```
 
-在 GitHub 遠端 `main` 的乾淨 clone（v0.2.0 最終程式碼）上實際執行：`cargo test --locked` → 10 個單元測試 + 10 個整合測試全部通過（20 passed, 0 failed）；`cargo build --release --locked` → Finished release，產物 `target/release/gaoji-toolkit.exe`。完整紀錄見本機 `target/evidence/clean-checkout.txt`。
+在 GitHub 遠端 `main` 的乾淨 clone（程式碼 commit `166cafe`，v0.3.0）上實際執行：`cargo test --locked` → 11 個單元測試 + 12 個整合測試全部通過（23 passed, 0 failed）；`cargo build --release --locked` → Finished release，產物 `target/release/gaoji-toolkit.exe` 3,842,560 bytes。完整紀錄見本機 `target/evidence/clean-checkout.txt`。
 
 ## 5. GitHub Actions 排程狀況（2026-12-31）
 
@@ -93,6 +93,7 @@ cargo build --release --locked
 - 觸發紀錄：
   - 2026-12-30T19:06:52Z `main` push（windows-latest）run 52819862917；tag v0.1.0 run 52819884204。兩者停在 queued **16 分鐘**，無 job steps，之後手動取消。
   - 改為 `windows-2022`、加入 `workflow_dispatch` 後：2026-12-30T19:27:53Z push run 52823497206、19:28:01Z workflow_dispatch run 52823518748，狀態仍為 queued、runner_name=null、steps=0。
+  - v0.3.0 推送後 run 52828795462（2026-12-30T19:59:15Z）仍為 queued（1 分 44 秒後查詢）；期間一次 dispatch run 曾短暫 in_progress 但被取消。
 - 排查：GitHub Status API 顯示 Actions operational；job labels 正確（`windows-2022`）；不是 YAML 或 billing 設定（公開倉庫、Actions 已啟用）。查詢社群回報，2026-12-17～12-30 期間有多起公開倉庫的 hosted runner 無法取得、Linux/Windows 都卡在 queued 的案例：
   - https://github.com/orgs/community/discussions/216835 （Since December 30, 2026, both ubuntu-latest and windows-latest stuck）
   - https://github.com/orgs/community/discussions/216729 （stuck queued 12 days）
