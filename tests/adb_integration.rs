@@ -1,5 +1,5 @@
 use gaoji_toolkit::adb::AdbClient;
-use gaoji_toolkit::jobs::{run_job, ActionKind, Event, Job};
+use gaoji_toolkit::jobs::{run_job, ActionKind, Event, Job, UninstallKind};
 use gaoji_toolkit::model::timeout_label;
 use serde_json::{json, Value};
 use std::fs;
@@ -897,4 +897,66 @@ async fn phone_screenshot_can_pull_to_screenshots_and_delete_remote() {
     assert!(log.contains("-s FAKE123 shell /system/bin/screencap -p /sdcard/2026-12-31_04-15-00.png"), "{log}");
     assert!(log.contains(&format!("-s FAKE123 pull /sdcard/2026-12-31_04-15-00.png {}", dest_dir.display())), "{log}");
     assert!(log.contains("-s FAKE123 shell rm /sdcard/2026-12-31_04-15-00.png"), "{log}");
+}
+
+
+#[tokio::test]
+async fn smart_uninstall_routes_third_party_and_system_with_triple_warning_command() {
+    let h = Harness::new(
+        vec![
+            rule("pm list package -3", "package:com.third\r\n"),
+            rule("pm list package -s", "package:com.sys\r\n"),
+            rule("uninstall com.third", "Success\r\n"),
+            rule("pm uninstall -k --user 0 com.sys", "Success\r\n"),
+        ],
+        json!({}),
+    );
+    let adb = h.exe.display().to_string();
+    let ev = run_job(Job::UninstallProbe {
+        adb: adb.clone(),
+        serial: "FAKE123".to_string(),
+        pkg: "com.third".to_string(),
+    })
+    .await;
+    assert!(matches!(ev, Event::UninstallProbe { result: Ok(UninstallKind::ThirdParty), .. }));
+    let ev = run_job(Job::UninstallProbe {
+        adb: adb.clone(),
+        serial: "FAKE123".to_string(),
+        pkg: "com.sys".to_string(),
+    })
+    .await;
+    assert!(matches!(ev, Event::UninstallProbe { result: Ok(UninstallKind::System), .. }));
+    let ev = run_job(Job::UninstallProbe {
+        adb: adb.clone(),
+        serial: "FAKE123".to_string(),
+        pkg: "com.missing".to_string(),
+    })
+    .await;
+    assert!(matches!(ev, Event::UninstallProbe { result: Ok(UninstallKind::Missing), .. }));
+
+    let ev = run_job(Job::SmartUninstall {
+        adb: adb.clone(),
+        serial: "FAKE123".to_string(),
+        pkg: "com.third".to_string(),
+        kind: UninstallKind::ThirdParty,
+    })
+    .await;
+    match ev {
+        Event::SmartUninstall { result: Ok(msg), .. } => assert!(msg.contains("已卸载 com.third")),
+        other => panic!("unexpected third-party uninstall: {other:?}"),
+    }
+    let ev = run_job(Job::SmartUninstall {
+        adb,
+        serial: "FAKE123".to_string(),
+        pkg: "com.sys".to_string(),
+        kind: UninstallKind::System,
+    })
+    .await;
+    match ev {
+        Event::SmartUninstall { result: Ok(msg), .. } => assert!(msg.contains("已卸载系统软件 com.sys")),
+        other => panic!("unexpected system uninstall: {other:?}"),
+    }
+    let log = h.log_text();
+    assert!(log.lines().any(|l| l == "-s FAKE123 uninstall com.third"), "{log}");
+    assert!(log.contains("-s FAKE123 shell pm uninstall -k --user 0 com.sys"), "{log}");
 }

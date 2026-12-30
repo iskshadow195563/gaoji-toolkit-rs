@@ -19,6 +19,13 @@ pub struct UninstallLockInfo {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UninstallKind {
+    ThirdParty,
+    System,
+    Missing,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ActionKind {
     Package,
     Display,
@@ -116,6 +123,17 @@ pub enum Job {
         pkg: String,
         num: u32,
         allow: bool,
+    },
+    UninstallProbe {
+        adb: String,
+        serial: String,
+        pkg: String,
+    },
+    SmartUninstall {
+        adb: String,
+        serial: String,
+        pkg: String,
+        kind: UninstallKind,
     },
     Foreground {
         adb: String,
@@ -234,6 +252,17 @@ pub enum Event {
         serial: String,
         result: Result<String, String>,
     },
+    UninstallProbe {
+        serial: String,
+        pkg: String,
+        result: Result<UninstallKind, String>,
+    },
+    SmartUninstall {
+        serial: String,
+        pkg: String,
+        kind: UninstallKind,
+        result: Result<String, String>,
+    },
     Foreground {
         serial: String,
         result: Result<(String, String), String>,
@@ -312,6 +341,8 @@ pub fn job_topic(job: &Job) -> &'static str {
         Job::PackageInfo { .. } => "package_info",
         Job::UninstallLockQuery { .. } => "uninstall_lock_query",
         Job::UninstallLockSet { .. } => "uninstall_lock_set",
+        Job::UninstallProbe { .. } => "uninstall_probe",
+        Job::SmartUninstall { .. } => "smart_uninstall",
         Job::Foreground { .. } => "foreground",
         Job::Wireless { .. } => "wireless",
         Job::AdbCommand { .. } => "terminal",
@@ -610,6 +641,71 @@ pub async fn run_job(job: Job) -> Event {
             }
             .await;
             Event::UninstallLockSet { serial, result }
+        }
+        Job::UninstallProbe { adb, serial, pkg } => {
+            let result = async {
+                let client = AdbClient::new(adb);
+                let third = client.shell(&serial, "pm list package -3", 20).await?;
+                if third.contains(&pkg) {
+                    return Ok(UninstallKind::ThirdParty);
+                }
+                let system = client.shell(&serial, "pm list package -s", 20).await?;
+                if system.contains(&pkg) {
+                    Ok(UninstallKind::System)
+                } else {
+                    Ok(UninstallKind::Missing)
+                }
+            }
+            .await;
+            Event::UninstallProbe {
+                serial,
+                pkg,
+                result,
+            }
+        }
+        Job::SmartUninstall {
+            adb,
+            serial,
+            pkg,
+            kind,
+        } => {
+            let result = async {
+                let client = AdbClient::new(adb);
+                match kind {
+                    UninstallKind::ThirdParty => {
+                        let out = client
+                            .run(&["-s", &serial, "uninstall", &pkg], 120)
+                            .await?;
+                        let text = format!("{}{}", out.stdout, out.stderr);
+                        if out.ok && out.stdout.contains("Success") {
+                            Ok(format!("已卸载 {pkg}"))
+                        } else {
+                            Err(text.trim().to_string())
+                        }
+                    }
+                    UninstallKind::System => {
+                        let out = client
+                            .shell_action(
+                                &serial,
+                                &format!("pm uninstall -k --user 0 {pkg}"),
+                            )
+                            .await?;
+                        if out.contains("Success") {
+                            Ok(format!("已卸载系统软件 {pkg}"))
+                        } else {
+                            Err(format!("卸载 {pkg} 失败。厂商不允许卸载该软件！"))
+                        }
+                    }
+                    UninstallKind::Missing => Err(format!("{pkg} 不存在！")),
+                }
+            }
+            .await;
+            Event::SmartUninstall {
+                serial,
+                pkg,
+                kind,
+                result,
+            }
         }
         Job::Foreground { adb, serial } => {
             let result = AdbClient::new(adb).foreground_package(&serial).await;

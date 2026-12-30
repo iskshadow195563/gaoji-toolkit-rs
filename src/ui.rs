@@ -1,6 +1,9 @@
 use crate::adb::{detect_adb, resolve_adb_setting, PackageFilter};
 use crate::file_dialog::{self, FileFilter};
-use crate::jobs::{job_topic, run_request, ActionKind, Event, Job, Request, RequestTracker, Response};
+use crate::jobs::{
+    job_topic, run_request, ActionKind, Event, Job, Request, RequestTracker, Response,
+    UninstallKind,
+};
 use crate::model::{timeout_label, trim_output_tail, Device, DeviceOverview, DisplayState, SystemUiState};
 use crate::original_ops::{self, GOOGLE_PACKAGES};
 use crate::script_gen::{
@@ -131,6 +134,12 @@ struct BatchDialog {
     title: String,
     message: String,
     log_path: Option<String>,
+}
+
+#[derive(Clone)]
+struct SystemUninstallFlow {
+    pkg: String,
+    stage: u8,
 }
 
 /// Prevents an automatic tab load from retrying forever after a failure.
@@ -272,6 +281,7 @@ pub struct GaojiApp {
     theme_cycle_pos: u8,
     android10_checked: bool,
     batch_dialog: Option<BatchDialog>,
+    system_uninstall: Option<SystemUninstallFlow>,
     battery_level_input: u32,
     battery_temp_input: f32,
     battery_stats_active: bool,
@@ -518,6 +528,7 @@ impl GaojiApp {
             theme_cycle_pos: 0,
             android10_checked: false,
             batch_dialog: None,
+            system_uninstall: None,
             battery_level_input: 80,
             battery_temp_input: 30.0,
             battery_stats_active: false,
@@ -600,7 +611,9 @@ impl GaojiApp {
             | Job::GoogleBatch { .. }
             | Job::PackageInfo { .. }
             | Job::UninstallLockQuery { .. }
-            | Job::UninstallLockSet { .. } => (true, false),
+            | Job::UninstallLockSet { .. }
+            | Job::UninstallProbe { .. }
+            | Job::SmartUninstall { .. } => (true, false),
             Job::Shell { kind: ActionKind::Other, .. }
             | Job::PhoneScreenshot { .. } => (false, true),
             _ => (false, false),
@@ -753,6 +766,8 @@ impl GaojiApp {
         self.wireless_busy = false;
         self.android10_checked = false;
         self.confirm = None;
+        self.batch_dialog = None;
+        self.system_uninstall = None;
     }
 
     fn tick_battery_stats(&mut self, ctx: &egui::Context) {
@@ -1340,6 +1355,76 @@ impl GaojiApp {
                 match result {
                     Ok(msg) => self.set_status(msg),
                     Err(e) => self.set_error(format!("卸载锁设置失败：{e}")),
+                }
+            }
+            Event::UninstallProbe {
+                serial,
+                pkg,
+                result,
+            } => {
+                if self.selected_serial.as_deref() != Some(serial.as_str()) {
+                    return;
+                }
+                self.package_busy = false;
+                match result {
+                    Ok(UninstallKind::ThirdParty) => {
+                        if let (Some(adb), Some(serial)) =
+                            (self.adb_resolved.clone(), self.selected_serial.clone())
+                        {
+                            self.confirm = Some(ConfirmRequest {
+                                message: format!("卸载 {pkg} ?"),
+                                job: Job::SmartUninstall {
+                                    adb,
+                                    serial,
+                                    pkg,
+                                    kind: UninstallKind::ThirdParty,
+                                },
+                            });
+                        }
+                    }
+                    Ok(UninstallKind::System) => {
+                        self.system_uninstall = Some(SystemUninstallFlow {
+                            pkg,
+                            stage: 0,
+                        });
+                    }
+                    Ok(UninstallKind::Missing) => {
+                        self.set_error(format!("{pkg} 不存在！"));
+                    }
+                    Err(e) => self.set_error(format!("卸载检测失败：{e}")),
+                }
+            }
+            Event::SmartUninstall {
+                serial,
+                pkg,
+                kind,
+                result,
+            } => {
+                if self.selected_serial.as_deref() != Some(serial.as_str()) {
+                    return;
+                }
+                self.package_busy = false;
+                match result {
+                    Ok(msg) => {
+                        self.set_status(msg);
+                        let op = match kind {
+                            UninstallKind::System => Some("卸载(系统软件)"),
+                            UninstallKind::ThirdParty => Some("卸载      "),
+                            UninstallKind::Missing => None,
+                        };
+                        if let Some(op) = op {
+                            let ts = crate::local_time::history_timestamp();
+                            let _ = original_ops::append_history(
+                                &self.log_dir,
+                                &ts,
+                                op,
+                                &pkg,
+                            );
+                        }
+                        self.load_packages();
+                        self.load_overview();
+                    }
+                    Err(e) => self.set_error(format!("卸载 {pkg} 失败：{e}")),
                 }
             }
             Event::ExtractApk { serial, pkg, dest, result } => {
@@ -1964,6 +2049,17 @@ impl GaojiApp {
                                     label: format!("清除資料 {pkg}"),
                                 },
                             });
+                        }
+                        if ui.add_enabled(!locked, egui::Button::new("卸载")).clicked() {
+                            if let (Some(adb), Some(s)) =
+                                (adb_opt.clone(), serial_opt.clone())
+                            {
+                                action = Some(Job::UninstallProbe {
+                                    adb,
+                                    serial: s,
+                                    pkg: pkg.clone(),
+                                });
+                            }
                         }
                         if ui.add_enabled(!locked, egui::Button::new("解除安裝（目前使用者）")).clicked() {
                             confirm_req = Some(ConfirmRequest {
@@ -3262,6 +3358,93 @@ impl GaojiApp {
         self.window_touch_control(ctx);
     }
 
+    fn uninstall_warning_window(&mut self, ctx: &egui::Context) {
+        let Some(flow) = self.system_uninstall.clone() else {
+            return;
+        };
+        let mut advance = false;
+        let mut cancel = false;
+        let mut confirm = false;
+        let title = match flow.stage {
+            0 => "警告",
+            1 => "警告！",
+            _ => "最后一次警告！",
+        };
+        egui::Window::new(title)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .default_width(460.0)
+            .show(ctx, |ui| match flow.stage {
+                0 => {
+                    ui.label(format!(
+                        "检测到 {} 为系统软件！\n卸载系统软件可能导致无法开机！建议使用[禁用]功能，效果相同。",
+                        flow.pkg
+                    ));
+                    ui.add_space(10.0);
+                    ui.horizontal(|ui| {
+                        if ui.button("坚持卸载").clicked() {
+                            advance = true;
+                        }
+                        if ui.button("取消").clicked() {
+                            cancel = true;
+                        }
+                    });
+                }
+                1 => {
+                    ui.label("警告！\n若无法开机，您可能需要清除手机全部数据，且懂得如何刷机救砖！");
+                    ui.add_space(10.0);
+                    ui.horizontal(|ui| {
+                        if ui
+                            .button("我是老手，已备份数据且有丰富的玩机救砖经验")
+                            .clicked()
+                        {
+                            advance = true;
+                        }
+                        if ui.button("取消").clicked() {
+                            cancel = true;
+                        }
+                    });
+                }
+                _ => {
+                    ui.label("最后一次警告！\n继续则代表您同意承担全部责任，一切后果与作者和软件无关！");
+                    ui.add_space(10.0);
+                    ui.horizontal(|ui| {
+                        if ui.button("取消").clicked() {
+                            cancel = true;
+                        }
+                        if ui.button("同意，一切后果由我个人承担").clicked() {
+                            confirm = true;
+                        }
+                    });
+                }
+            });
+        if cancel {
+            self.system_uninstall = None;
+            return;
+        }
+        if advance {
+            self.system_uninstall = Some(SystemUninstallFlow {
+                pkg: flow.pkg,
+                stage: flow.stage + 1,
+            });
+            return;
+        }
+        if confirm {
+            self.system_uninstall = None;
+            if let (Some(adb), Some(serial)) =
+                (self.adb_resolved.clone(), self.selected_serial.clone())
+            {
+                self.submit(Job::SmartUninstall {
+                    adb,
+                    serial,
+                    pkg: flow.pkg,
+                    kind: UninstallKind::System,
+                });
+            }
+        }
+    }
+
     fn batch_dialog_window(&mut self, ctx: &egui::Context) {
         let Some(dialog) = self.batch_dialog.clone() else {
             return;
@@ -4182,6 +4365,7 @@ impl eframe::App for GaojiApp {
         self.central_panel(ctx);
         self.script_helper_windows(ctx);
         self.batch_dialog_window(ctx);
+        self.uninstall_warning_window(ctx);
         self.status_panel(ctx);
         self.confirm_dialog(ctx);
         if self.pending > 0 {
