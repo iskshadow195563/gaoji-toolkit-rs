@@ -1718,9 +1718,18 @@ impl GaojiApp {
                 .show(ui, |ui| {
                     kv(ui, "品牌", if ov.brand.is_empty() { "未知" } else { &ov.brand });
                     kv(ui, "型號", if ov.model.is_empty() { "未知" } else { &ov.model });
+                    kv(ui, "ODM 代號", if ov.odm.is_empty() { "N/A" } else { &ov.odm });
                     kv(ui, "Android", &format!("{}（API {}）", ov.android, ov.sdk));
                     kv(ui, "CPU ABI", if ov.abi.is_empty() { "未知" } else { &ov.abi });
                     kv(ui, "SoC／平台", if ov.soc.is_empty() { "未知" } else { &ov.soc });
+                    kv(ui, "主板 ID", if ov.board_id.is_empty() { "N/A" } else { &ov.board_id });
+                    kv(ui, "內核版本", if ov.kernel.is_empty() { "N/A" } else { &ov.kernel });
+                    kv(ui, "閃存類型", if ov.flash_type.is_empty() { "N/A" } else { &ov.flash_type });
+                    let uptime = ov
+                        .uptime_secs
+                        .map(crate::model::format_uptime)
+                        .unwrap_or_else(|| "N/A".to_string());
+                    kv(ui, "已開機", &uptime);
                     kv(ui, "螢幕解析度", if ov.wm_size.is_empty() { "未知" } else { &ov.wm_size });
                     kv(ui, "顯示密度", &format!("{} dpi", ov.wm_density));
                     kv(ui, "序列號", if ov.serial.is_empty() { "未知" } else { &ov.serial });

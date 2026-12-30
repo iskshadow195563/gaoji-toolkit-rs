@@ -71,7 +71,7 @@ fn rule(contains: &str, stdout: &str) -> Value {
 fn battery(mut extra: Vec<Value>, default: Value) -> Harness {
     let mut rules = vec![
         rule("devices -l", "List of devices attached\r\nFAKE123\tdevice model:Pixel_9 product:husky device:husky transport_id:1\r\n\r\n"),
-        rule("shell getprop", "[ro.product.brand]: [Google]\n[ro.product.model]: [Pixel 9]\n[ro.build.version.release]: [14]\n[ro.build.version.sdk]: [34]\n[ro.product.cpu.abi]: [arm64-v8a]\n[ro.soc.model]: [Tensor G4]\n[ro.build.display.id]: [AP4A]\n[ro.build.fingerprint]: [google/husky/husky:14/AP4A:user/release-keys]\n[ro.serialno]: [FAKE123]\n"),
+        rule("shell getprop", "[ro.product.brand]: [Google]\n[ro.product.model]: [Pixel 9]\n[ro.product.odm.name]: [husky_odm]\n[ro.build.version.release]: [14]\n[ro.build.version.sdk]: [34]\n[ro.product.cpu.abi]: [arm64-v8a]\n[ro.soc.model]: [Tensor G4]\n[ro.build.display.id]: [AP4A]\n[ro.build.fingerprint]: [google/husky/husky:14/AP4A:user/release-keys]\n[ro.serialno]: [FAKE123]\n"),
         rule("shell wm size", "Physical size: 1080x2400\r\n"),
         rule("shell wm density", "Physical density: 440\r\n"),
         rule(
@@ -86,10 +86,16 @@ fn battery(mut extra: Vec<Value>, default: Value) -> Harness {
 #[tokio::test]
 async fn reads_use_direct_adb_and_parse_overview() {
     let h = battery(
-        vec![rule(
-            "scaling_cur_freq",
-            "1800000\r\n1800000\r\n2400000\r\n300000\r\n",
-        )],
+        vec![
+            rule(
+                "scaling_cur_freq",
+                "1800000\r\n1800000\r\n2400000\r\n300000\r\n",
+            ),
+            rule("soc0/serial_number", "0xABC123\r\n"),
+            rule("uname -r", "5.15.104-android14\r\n"),
+            rule("proc/uptime", "90061.20 1234.5\r\n"),
+            rule("ls /dev/block", "sda\r\nsda1\r\n"),
+        ],
         json!({}),
     );
     let c = h.client();
@@ -102,6 +108,11 @@ async fn reads_use_direct_adb_and_parse_overview() {
     let ov = c.overview("FAKE123").await.unwrap();
     assert_eq!(ov.brand, "Google");
     assert_eq!(ov.model, "Pixel 9");
+    assert_eq!(ov.odm, "husky_odm");
+    assert_eq!(ov.board_id, "0xABC123");
+    assert_eq!(ov.kernel, "5.15.104-android14");
+    assert_eq!(ov.uptime_secs, Some(90_061));
+    assert_eq!(ov.flash_type, "UFS");
     assert_eq!(ov.android, "14");
     assert_eq!(ov.sdk, "34");
     assert_eq!(ov.wm_size, "1080x2400");

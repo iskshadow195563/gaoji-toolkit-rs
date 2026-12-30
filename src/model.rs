@@ -66,10 +66,15 @@ impl BatteryInfo {
 pub struct DeviceOverview {
     pub brand: String,
     pub model: String,
+    pub odm: String,
     pub android: String,
     pub sdk: String,
     pub abi: String,
     pub soc: String,
+    pub board_id: String,
+    pub kernel: String,
+    pub flash_type: String,
+    pub uptime_secs: Option<u64>,
     pub build_id: String,
     pub fingerprint: String,
     pub serial: String,
@@ -288,16 +293,45 @@ pub fn build_overview(
     DeviceOverview {
         brand: get("ro.product.brand"),
         model,
+        odm: get("ro.product.odm.name"),
         android: get("ro.build.version.release"),
         sdk: get("ro.build.version.sdk"),
         abi: get("ro.product.cpu.abi"),
         soc,
+        board_id: String::new(),
+        kernel: String::new(),
+        flash_type: String::new(),
+        uptime_secs: None,
         build_id: get("ro.build.display.id"),
         fingerprint: get("ro.build.fingerprint"),
         serial,
         wm_size: parse_display_size(wm_size_out),
         wm_density: parse_density(wm_density_out),
         battery,
+    }
+}
+
+pub fn parse_uptime_seconds(text: &str) -> Option<u64> {
+    text.split_whitespace()
+        .next()?
+        .parse::<f64>()
+        .ok()
+        .filter(|v| v.is_finite() && *v >= 0.0)
+        .map(|v| v as u64)
+}
+
+pub fn format_uptime(seconds: u64) -> String {
+    let days = seconds / 86_400;
+    let hours = (seconds % 86_400) / 3_600;
+    let minutes = (seconds % 3_600) / 60;
+    format!("{days}天{hours}時{minutes}分")
+}
+
+pub fn flash_type_from_blocks(text: &str) -> &'static str {
+    if text.contains("sda") {
+        "UFS"
+    } else {
+        "eMMC"
     }
 }
 
@@ -334,6 +368,16 @@ mod tests {
         assert_eq!(p.get("ro.product.brand").map(String::as_str), Some("Redmi"));
         assert_eq!(p.get("ro.product.model").map(String::as_str), Some("M2104K10AC"));
         assert!(p.get("ro.build.fingerprint").unwrap().contains("chopin"));
+    }
+
+    #[test]
+    fn uptime_and_flash_helpers_match_original_home_page() {
+        assert_eq!(parse_uptime_seconds("12345.67 234.5\n"), Some(12345));
+        assert_eq!(parse_uptime_seconds("bad"), None);
+        assert_eq!(format_uptime(90_061), "1天1時1分");
+        assert_eq!(format_uptime(59), "0天0時0分");
+        assert_eq!(flash_type_from_blocks("sda sda1 mmcblk0"), "UFS");
+        assert_eq!(flash_type_from_blocks("mmcblk0p1"), "eMMC");
     }
 
     #[test]

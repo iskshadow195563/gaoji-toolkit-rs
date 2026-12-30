@@ -121,7 +121,24 @@ impl AdbClient {
         )?;
         let props = parse_getprop(&props);
         let battery = parse_battery(&battery);
-        Ok(build_overview(&props, &size, &density, battery, serial))
+        let (board, kernel, uptime, blocks) = tokio::join!(
+            self.shell(serial, "cat /sys/devices/soc0/serial_number", 10),
+            self.shell(serial, "uname -r", 10),
+            self.shell(serial, "cat /proc/uptime", 10),
+            self.shell(serial, "ls /dev/block", 10),
+        );
+        let mut overview = build_overview(&props, &size, &density, battery, serial);
+        overview.board_id = board.unwrap_or_default().trim().to_string();
+        overview.kernel = kernel.unwrap_or_default().trim().to_string();
+        let uptime_text = uptime.unwrap_or_default();
+        overview.uptime_secs = parse_uptime_seconds(&uptime_text);
+        let blocks_text = blocks.unwrap_or_default();
+        overview.flash_type = if blocks_text.trim().is_empty() {
+            String::new()
+        } else {
+            flash_type_from_blocks(&blocks_text).to_string()
+        };
+        Ok(overview)
     }
 
     pub async fn display_state(&self, serial: &str) -> Result<DisplayState, String> {
