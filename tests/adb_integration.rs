@@ -1,5 +1,6 @@
 use gaoji_toolkit::adb::AdbClient;
 use gaoji_toolkit::jobs::{run_job, ActionKind, Event, Job};
+use gaoji_toolkit::model::timeout_label;
 use serde_json::{json, Value};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -164,6 +165,9 @@ async fn package_display_and_battery_writes_pass_exact_arguments() {
         ("dumpsys battery set level 42", ActionKind::Battery),
         ("dumpsys battery set temp 350", ActionKind::Battery),
         ("dumpsys battery reset", ActionKind::Battery),
+        ("input keyevent 3", ActionKind::Other),
+        ("input tap 540 1200", ActionKind::Other),
+        ("input swipe 540 1800 540 600 300", ActionKind::Other),
     ];
     for (cmd, kind) in &cases {
         let ev = run_job(Job::Shell {
@@ -379,4 +383,86 @@ async fn missing_fake_adb_binary_is_an_error_not_silence() {
     let c = AdbClient::new("Z:\\definitely-missing\\adb.exe");
     let err = c.devices().await.unwrap_err();
     assert!(err.contains("無法執行 adb"), "unexpected error: {err}");
+}
+
+
+#[tokio::test]
+async fn display_state_preserves_never_timeout_ms() {
+    let h = battery(
+        vec![
+            rule("settings get system font_scale", "1.15\r\n"),
+            rule("settings get global window_animation_scale", "0.5\r\n"),
+            rule("settings get global transition_animation_scale", "0.75\r\n"),
+            rule("settings get global animator_duration_scale", "0.25\r\n"),
+            rule("settings get system screen_off_timeout", "2147483647\r\n"),
+        ],
+        json!({}),
+    );
+    let st = h.client().display_state("FAKE123").await.unwrap();
+    assert_eq!(st.screen_timeout_ms, 2_147_483_647);
+    assert_eq!(timeout_label(st.screen_timeout_ms), "永不（系統最大值）");
+    assert_eq!(st.font_scale, 1.15);
+    assert_eq!(st.window_scale, 0.5);
+    assert_eq!(st.transition_scale, 0.75);
+    assert_eq!(st.animator_scale, 0.25);
+}
+
+#[tokio::test]
+async fn script_job_runs_lines_in_order_and_stops_on_first_error() {
+    let h = Harness::new(
+        vec![
+            rule("shell wm size", "Physical size: 1080x2400\r\n"),
+            rule("shell echo hi", "hi\r\n"),
+        ],
+        json!({"stdout": "ok\r\n"}),
+    );
+    let ev = run_job(Job::Script {
+        adb: h.exe.display().to_string(),
+        serial: "FAKE123".to_string(),
+        script: "# comment line\nwm size\necho hi\n".to_string(),
+        delay_ms: 0,
+    })
+    .await;
+    match ev {
+        Event::Script { serial, result } => {
+            assert_eq!(serial, "FAKE123");
+            let log = result.unwrap();
+            assert!(log.contains("$ wm size"), "{log}");
+            assert!(log.contains("Physical size: 1080x2400"), "{log}");
+            assert!(log.contains("$ echo hi"), "{log}");
+            assert!(log.contains("hi"), "{log}");
+            assert!(!log.contains("# comment", ), "{log}");
+            let wm = log.find("$ wm size").unwrap();
+            let hi = log.find("$ echo hi").unwrap();
+            assert!(wm < hi, "commands must run in file order: {log}");
+        }
+        other => panic!("unexpected event: {other:?}"),
+    }
+    let log = h.log_text();
+    let lines: Vec<&str> = log.lines().collect();
+    assert_eq!(lines, vec!["-s FAKE123 shell wm size", "-s FAKE123 shell echo hi"]);
+
+    // A failing command must stop the script and never run the following line.
+    let h2 = Harness::new(
+        vec![rule("shell echo ok", "ok\r\n")],
+        json!({"stderr": "boom\r\n", "exit": 1}),
+    );
+    let ev = run_job(Job::Script {
+        adb: h2.exe.display().to_string(),
+        serial: "FAKE123".to_string(),
+        script: "echo ok\necho fail\necho never\n".to_string(),
+        delay_ms: 0,
+    })
+    .await;
+    match ev {
+        Event::Script { result: Err(log), .. } => {
+            assert!(log.contains("$ echo ok"), "{log}");
+            assert!(log.contains("$ echo fail"), "{log}");
+            assert!(log.contains("[錯誤]"), "{log}");
+            assert!(log.contains("boom"), "{log}");
+            assert!(!log.contains("echo never"), "script must stop on first error: {log}");
+        }
+        other => panic!("expected script error, got {other:?}"),
+    }
+    assert!(!h2.log_text().contains("echo never"));
 }

@@ -208,6 +208,18 @@ pub fn parse_float(text: &str) -> Option<f32> {
     text.trim().parse::<f32>().ok()
 }
 
+/// Human-readable screen timeout. Android uses INT32_MAX (2147483647 ms) for
+/// "never"; keep that exact value when round-tripping through the UI.
+pub fn timeout_label(ms: u32) -> String {
+    if ms >= 2_000_000_000 {
+        "永不（系統最大值）".to_string()
+    } else if ms >= 60_000 {
+        format!("{:.1} 秒（{:.1} 分）", ms as f64 / 1000.0, ms as f64 / 60_000.0)
+    } else {
+        format!("{:.1} 秒", ms as f64 / 1000.0)
+    }
+}
+
 pub fn build_overview(
     props: &HashMap<String, String>,
     wm_size_out: &str,
@@ -311,6 +323,13 @@ mod tests {
         let density = "Physical density: 440\nOverride density: 320\n";
         assert_eq!(parse_density(density), "320");
         assert_eq!(parse_display_size("Physical size: 1080x2400\n"), "1080x2400");
+    }
+
+    #[test]
+    fn timeout_never_is_preserved_and_labelled() {
+        assert_eq!(timeout_label(2_147_483_647), "永不（系統最大值）");
+        assert_eq!(timeout_label(30_000), "30.0 秒");
+        assert_eq!(timeout_label(90_000), "90.0 秒（1.5 分）");
     }
 
     #[test]

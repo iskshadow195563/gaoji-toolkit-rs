@@ -2,6 +2,7 @@ use crate::adb::{AdbClient, PackageFilter};
 use crate::model::{Device, DeviceOverview, DisplayState};
 use std::collections::HashMap;
 use std::path::Path;
+use std::time::Duration;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ActionKind {
@@ -9,6 +10,7 @@ pub enum ActionKind {
     Display,
     Battery,
     Terminal,
+    Other,
 }
 
 #[derive(Clone, Debug)]
@@ -66,6 +68,12 @@ pub enum Job {
         serial: String,
         mode: String,
     },
+    Script {
+        adb: String,
+        serial: String,
+        script: String,
+        delay_ms: u64,
+    },
 }
 
 #[derive(Debug)]
@@ -118,6 +126,10 @@ pub enum Event {
         serial: String,
         result: Result<String, String>,
     },
+    Script {
+        serial: String,
+        result: Result<String, String>,
+    },
 }
 
 /// A request envelope carries a monotonically increasing id and a "topic".
@@ -151,11 +163,13 @@ pub fn job_topic(job: &Job) -> &'static str {
             ActionKind::Display => "action_display",
             ActionKind::Battery => "action_battery",
             ActionKind::Terminal => "terminal",
+            ActionKind::Other => "action_other",
         },
         Job::Install { .. } => "install",
         Job::ExtractApk { .. } => "extract",
         Job::Screenshot { .. } => "screenshot",
         Job::Reboot { .. } => "reboot",
+        Job::Script { .. } => "script",
     }
 }
 
@@ -286,6 +300,49 @@ pub async fn run_job(job: Job) -> Event {
         Job::Reboot { adb, serial, mode } => {
             let result = AdbClient::new(adb).reboot(&serial, &mode).await;
             Event::Reboot { serial, result }
+        }
+        Job::Script {
+            adb,
+            serial,
+            script,
+            delay_ms,
+        } => {
+            let result = async {
+                let client = AdbClient::new(adb);
+                let mut log = String::new();
+                let mut count = 0usize;
+                for raw in script.lines() {
+                    let cmd = raw.trim();
+                    if cmd.is_empty() || cmd.starts_with('#') {
+                        continue;
+                    }
+                    count += 1;
+                    log.push_str(&format!("$ {cmd}\n"));
+                    match client.shell_action(&serial, cmd).await {
+                        Ok(out) => {
+                            let out = out.trim_end();
+                            if !out.is_empty() {
+                                log.push_str(out);
+                                log.push('\n');
+                            }
+                        }
+                        Err(e) => {
+                            log.push_str(&format!("[錯誤] {e}\n"));
+                            return Err(log);
+                        }
+                    }
+                    if delay_ms > 0 {
+                        tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                    }
+                }
+                if count == 0 {
+                    Err("腳本沒有任何可執行指令".to_string())
+                } else {
+                    Ok(log)
+                }
+            }
+            .await;
+            Event::Script { serial, result }
         }
     }
 }

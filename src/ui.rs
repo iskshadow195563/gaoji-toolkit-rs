@@ -1,17 +1,18 @@
 use crate::adb::{detect_adb, resolve_adb_setting, PackageFilter};
 use crate::jobs::{job_topic, run_request, ActionKind, Event, Job, Request, RequestTracker, Response};
-use crate::model::{Device, DeviceOverview, DisplayState};
+use crate::model::{timeout_label, Device, DeviceOverview, DisplayState};
 use eframe::egui::{self, Color32, RichText};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::sync::mpsc::Receiver;
 use std::time::Duration;
 
-const TABS: [(Tab, &str); 8] = [
+const TABS: [(Tab, &str); 9] = [
     (Tab::Overview, "設備概覽"),
     (Tab::Apps, "應用管理"),
     (Tab::Display, "顯示與系統"),
     (Tab::Battery, "電池"),
+    (Tab::Scripts, "腳本與模擬"),
     (Tab::Screenshot, "截圖"),
     (Tab::Terminal, "ADB 終端"),
     (Tab::Settings, "設定"),
@@ -24,6 +25,7 @@ enum Tab {
     Apps,
     Display,
     Battery,
+    Scripts,
     Screenshot,
     Terminal,
     Settings,
@@ -106,7 +108,9 @@ pub struct GaojiApp {
     win_anim_input: f32,
     trans_anim_input: f32,
     animator_anim_input: f32,
-    timeout_input: u32,
+    timeout_input_ms: u32,
+    package_busy: bool,
+    input_busy: bool,
     packages: Vec<String>,
     package_filter: PackageFilter,
     package_search: String,
@@ -117,6 +121,17 @@ pub struct GaojiApp {
     apk_dest_dir: String,
     battery_level_input: u32,
     battery_temp_input: f32,
+    script_text: String,
+    script_output: String,
+    script_busy: bool,
+    script_delay_ms: u32,
+    tap_x: i32,
+    tap_y: i32,
+    swipe_x1: i32,
+    swipe_y1: i32,
+    swipe_x2: i32,
+    swipe_y2: i32,
+    swipe_ms: u32,
     terminal_input: String,
     terminal_output: String,
     terminal_busy: bool,
@@ -235,7 +250,9 @@ impl GaojiApp {
             win_anim_input: 1.0,
             trans_anim_input: 1.0,
             animator_anim_input: 1.0,
-            timeout_input: 60,
+            timeout_input_ms: 60_000,
+            package_busy: false,
+            input_busy: false,
             packages: Vec::new(),
             package_filter: PackageFilter::All,
             package_search: String::new(),
@@ -246,6 +263,17 @@ impl GaojiApp {
             apk_dest_dir,
             battery_level_input: 80,
             battery_temp_input: 30.0,
+            script_text: "# 每行一條 adb shell 指令；# 開頭為註解。\ngetprop ro.product.model\nwm size\n".to_string(),
+            script_output: String::new(),
+            script_busy: false,
+            script_delay_ms: 0,
+            tap_x: 540,
+            tap_y: 1200,
+            swipe_x1: 540,
+            swipe_y1: 1800,
+            swipe_x2: 540,
+            swipe_y2: 600,
+            swipe_ms: 300,
             terminal_input: String::new(),
             terminal_output: String::new(),
             terminal_busy: false,
@@ -273,10 +301,23 @@ impl GaojiApp {
     }
 
     fn submit(&mut self, job: Job) {
+        let (package_op, other_op) = match &job {
+            Job::Shell { kind: ActionKind::Package, .. }
+            | Job::ExtractApk { .. }
+            | Job::Install { .. } => (true, false),
+            Job::Shell { kind: ActionKind::Other, .. } => (false, true),
+            _ => (false, false),
+        };
         let topic = job_topic(&job);
         let id = self.tracker.issue(topic);
         if self.job_tx.send(Request { id, topic, job }).is_ok() {
             self.pending += 1;
+            if package_op {
+                self.package_busy = true;
+            }
+            if other_op {
+                self.input_busy = true;
+            }
         } else {
             self.set_error("背景工作執行緒已停止");
         }
@@ -364,6 +405,10 @@ impl GaojiApp {
         self.screenshot_texture = None;
         self.screenshot_dims = None;
         self.screenshot_loading = false;
+        self.package_busy = false;
+        self.input_busy = false;
+        self.script_busy = false;
+        self.script_output.clear();
         self.terminal_busy = false;
         self.terminal_output.clear();
         self.confirm = None;
@@ -481,7 +526,7 @@ impl GaojiApp {
                             self.win_anim_input = state.window_scale;
                             self.trans_anim_input = state.transition_scale;
                             self.animator_anim_input = state.animator_scale;
-                            self.timeout_input = (state.screen_timeout_ms / 1000).clamp(15, 1800);
+                            self.timeout_input_ms = state.screen_timeout_ms;
                             self.display = Some(state);
                         }
                         Err(e) => self.set_error(format!("讀取顯示設定失敗：{e}")),
@@ -519,6 +564,7 @@ impl GaojiApp {
                             }
                         }
                         ActionKind::Package => {
+                            self.package_busy = false;
                             self.set_status(format!("{label}：{msg}"));
                             self.load_packages();
                             self.load_overview();
@@ -532,12 +578,22 @@ impl GaojiApp {
                             self.set_status(format!("{label}：{msg}"));
                             self.load_overview();
                         }
+                        ActionKind::Other => {
+                            self.input_busy = false;
+                            self.set_status(format!("{label}：{msg}"));
+                        }
                     }
                 }
                 Err(e) => {
                     if kind == ActionKind::Terminal {
                         self.terminal_busy = false;
                         self.terminal_output.push_str(&format!("$ {label}\n[錯誤] {e}\n\n"));
+                    }
+                    if kind == ActionKind::Package {
+                        self.package_busy = false;
+                    }
+                    if kind == ActionKind::Other {
+                        self.input_busy = false;
                     }
                     self.set_error(format!("{label} 失敗：{e}"));
                 }
@@ -547,6 +603,7 @@ impl GaojiApp {
                 if self.selected_serial.as_deref() != Some(serial.as_str()) {
                     return;
                 }
+                self.package_busy = false;
                 match result {
                     Ok(msg) => {
                         self.set_status(format!("安裝：{msg}"));
@@ -560,6 +617,7 @@ impl GaojiApp {
                 if self.selected_serial.as_deref() != Some(serial.as_str()) {
                     return;
                 }
+                self.package_busy = false;
                 match result {
                     Ok(msg) => self.set_status(format!("{pkg}：{msg}（{dest}）")),
                     Err(e) => self.set_error(format!("提取 {pkg} 失敗：{e}")),
@@ -579,6 +637,28 @@ impl GaojiApp {
                         self.set_status(format!("截圖已儲存：{dest}（{w}×{h}）"));
                     }
                     Err(e) => self.set_error(format!("截圖失敗：{e}")),
+                }
+            }
+            Event::Script { serial, result } => {
+                if self.selected_serial.as_deref() != Some(serial.as_str()) {
+                    return;
+                }
+                self.script_busy = false;
+                match result {
+                    Ok(log) => {
+                        self.script_output.push_str(&log);
+                        self.script_output.push('\n');
+                        self.set_status("腳本執行完成");
+                    }
+                    Err(log_or_err) => {
+                        self.script_output.push_str(&log_or_err);
+                        self.script_output.push_str("\n\n");
+                        self.set_error("腳本執行失敗（詳見輸出）");
+                    }
+                }
+                if self.script_output.len() > 400_000 {
+                    let tail = self.script_output.split_off(self.script_output.len() - 200_000);
+                    self.script_output = tail;
                 }
             }
             Event::Reboot { serial, result } => {
@@ -680,6 +760,7 @@ impl GaojiApp {
             Tab::Apps => self.ui_apps(ui),
             Tab::Display => self.ui_display(ui),
             Tab::Battery => self.ui_battery(ui),
+            Tab::Scripts => self.ui_scripts(ui),
             Tab::Screenshot => self.ui_screenshot(ui),
             Tab::Terminal => self.ui_terminal(ui),
             Tab::Settings => self.ui_settings(ctx, ui),
@@ -688,25 +769,50 @@ impl GaojiApp {
     }
 
     fn status_panel(&mut self, ctx: &egui::Context) {
+        let status_text = if self.status.is_empty() {
+            "就緒".to_string()
+        } else {
+            self.status.clone()
+        };
+        let color = if self.status_err {
+            Color32::from_rgb(255, 120, 120)
+        } else {
+            ctx.style().visuals.weak_text_color()
+        };
+        let adb_text = match &self.adb_resolved {
+            Some(p) => format!("adb: {p}"),
+            None => "adb: 未找到".to_string(),
+        };
+        let pending = self.pending;
         egui::TopBottomPanel::bottom("status_bar").show(ctx, |ui| {
-            ui.add_space(3.0);
+            ui.add_space(2.0);
+            // Row 1: full result message on its own line; truncated with ellipsis
+            // and the complete text available as a hover tooltip.
             ui.horizontal(|ui| {
-                let color = if self.status_err {
-                    Color32::from_rgb(255, 120, 120)
-                } else {
-                    ui.visuals().weak_text_color()
-                };
-                ui.colored_label(color, &self.status);
+                ui.add(
+                    egui::Label::new(RichText::new(&status_text).color(color)).truncate(),
+                )
+                .on_hover_text(&status_text);
+            });
+            // Row 2: adb path on the left, pending count on the right; never overlap.
+            ui.horizontal(|ui| {
+                let reserved = 104.0;
+                let avail = (ui.available_width() - reserved).max(80.0);
+                ui.allocate_ui_with_layout(
+                    egui::vec2(avail, 16.0),
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| {
+                        ui.add(
+                            egui::Label::new(RichText::new(&adb_text).small().weak()).truncate(),
+                        )
+                        .on_hover_text(&adb_text);
+                    },
+                );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.label(format!("背景工作 {}", self.pending));
-                    ui.separator();
-                    ui.label(match &self.adb_resolved {
-                        Some(p) => format!("adb: {p}"),
-                        None => "adb: 未找到".to_string(),
-                    });
+                    ui.label(RichText::new(format!("背景工作 {pending}")).small());
                 });
             });
-            ui.add_space(3.0);
+            ui.add_space(2.0);
         });
     }
 
@@ -861,6 +967,9 @@ impl GaojiApp {
             if ui.add_enabled(can, egui::Button::new("重啟到 Recovery")).clicked() {
                 self.ask_reboot("確定要重啟到 Recovery 嗎？", "recovery");
             }
+            if ui.add_enabled(can, egui::Button::new("重啟到 EDL（9008）")).clicked() {
+                self.ask_reboot("確定要重啟到 EDL（9008）模式嗎？僅部分機型支援。", "edl");
+            }
             if ui.add_enabled(can, egui::Button::new("關機")).clicked() {
                 self.ask_reboot("確定要關機嗎？", "-p");
             }
@@ -893,6 +1002,13 @@ impl GaojiApp {
         if serial_opt.is_none() || adb_opt.is_none() {
             ui.label("請先連接裝置，或到「設定」確認 adb 路徑有效。");
             return;
+        }
+        let locked = self.package_busy || self.packages_loading || self.confirm.is_some();
+        if self.package_busy {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label("套件操作執行中，完成前按鈕已停用…");
+            });
         }
         ui.add_space(4.0);
         let mut filter = self.package_filter;
@@ -969,7 +1085,7 @@ impl GaojiApp {
                     ui.label(RichText::new("已選取套件").weak());
                     ui.label(RichText::new(pkg).size(16.0).strong());
                     ui.add_space(6.0);
-                    if ui.button("啟動（開啟主畫面）").clicked() {
+                    if ui.add_enabled(!locked, egui::Button::new("啟動（開啟主畫面）")).clicked() {
                         if let (Some(adb), Some(s)) = (adb_opt.clone(), serial_opt.clone()) {
                             action = Some(Job::Shell {
                                 adb,
@@ -980,7 +1096,7 @@ impl GaojiApp {
                             });
                         }
                     }
-                    if ui.button("強制停止").clicked() {
+                    if ui.add_enabled(!locked, egui::Button::new("強制停止")).clicked() {
                         if let (Some(adb), Some(s)) = (adb_opt.clone(), serial_opt.clone()) {
                             action = Some(Job::Shell {
                                 adb,
@@ -991,7 +1107,7 @@ impl GaojiApp {
                             });
                         }
                     }
-                    if ui.button("啟用").clicked() {
+                    if ui.add_enabled(!locked, egui::Button::new("啟用")).clicked() {
                         if let (Some(adb), Some(s)) = (adb_opt.clone(), serial_opt.clone()) {
                             action = Some(Job::Shell {
                                 adb,
@@ -1003,7 +1119,7 @@ impl GaojiApp {
                         }
                     }
                     if let (Some(adb), Some(s)) = (adb_opt.clone(), serial_opt.clone()) {
-                        if ui.button("停用").clicked() {
+                        if ui.add_enabled(!locked, egui::Button::new("停用")).clicked() {
                             confirm_req = Some(ConfirmRequest {
                                 message: format!("確定要停用 {pkg} 嗎？（可用「啟用」還原）"),
                                 job: Job::Shell {
@@ -1015,7 +1131,7 @@ impl GaojiApp {
                                 },
                             });
                         }
-                        if ui.button("清除資料").clicked() {
+                        if ui.add_enabled(!locked, egui::Button::new("清除資料")).clicked() {
                             confirm_req = Some(ConfirmRequest {
                                 message: format!("確定要清除 {pkg} 的所有資料嗎？此動作無法復原。"),
                                 job: Job::Shell {
@@ -1027,7 +1143,7 @@ impl GaojiApp {
                                 },
                             });
                         }
-                        if ui.button("解除安裝（目前使用者）").clicked() {
+                        if ui.add_enabled(!locked, egui::Button::new("解除安裝（目前使用者）")).clicked() {
                             confirm_req = Some(ConfirmRequest {
                                 message: format!("確定要為目前使用者移除 {pkg} 嗎？（系統套件可用 pm install-existing 還原）"),
                                 job: Job::Shell {
@@ -1039,7 +1155,7 @@ impl GaojiApp {
                                 },
                             });
                         }
-                        if ui.button("解除安裝（完全）").clicked() {
+                        if ui.add_enabled(!locked, egui::Button::new("解除安裝（完全）")).clicked() {
                             confirm_req = Some(ConfirmRequest {
                                 message: format!("確定要完全解除安裝 {pkg} 嗎？此動作無法復原。"),
                                 job: Job::Shell {
@@ -1051,7 +1167,7 @@ impl GaojiApp {
                                 },
                             });
                         }
-                        if ui.button("提取 APK").clicked() {
+                        if ui.add_enabled(!locked, egui::Button::new("提取 APK")).clicked() {
                             action = Some(Job::ExtractApk {
                                 adb,
                                 serial: s,
@@ -1072,7 +1188,7 @@ impl GaojiApp {
         ui.add_space(10.0);
         ui.separator();
         ui.label(RichText::new("安裝 APK").strong());
-        let install_ready = adb_opt.is_some() && serial_opt.is_some() && !self.install_path.trim().is_empty();
+        let install_ready = adb_opt.is_some() && serial_opt.is_some() && !self.install_path.trim().is_empty() && !locked;
         ui.horizontal(|ui| {
             ui.add(
                 egui::TextEdit::singleline(&mut self.install_path)
@@ -1137,12 +1253,7 @@ impl GaojiApp {
                         kv(ui, "視窗動畫", &format!("{:.2}x", st.window_scale));
                         kv(ui, "過渡動畫", &format!("{:.2}x", st.transition_scale));
                         kv(ui, "Animator 時長", &format!("{:.2}x", st.animator_scale));
-                        let timeout_text = if st.screen_timeout_ms >= 2_000_000_000 {
-                            "永不（系統最大值）".to_string()
-                        } else {
-                            format!("{:.0} 秒", st.screen_timeout_ms as f32 / 1000.0)
-                        };
-                        kv(ui, "螢幕逾時", &timeout_text);
+                        kv(ui, "螢幕逾時", &timeout_label(st.screen_timeout_ms));
                     });
             });
         } else {
@@ -1215,10 +1326,25 @@ impl GaojiApp {
             }
         });
         ui.horizontal(|ui| {
-            ui.label("螢幕逾時（秒）");
-            ui.add(egui::DragValue::new(&mut self.timeout_input).speed(1).range(15..=1800));
+            ui.label("螢幕逾時（毫秒）");
+            ui.add(
+                egui::DragValue::new(&mut self.timeout_input_ms)
+                    .speed(1000)
+                    .range(15_000..=2_147_483_647),
+            );
+            if ui.button("設為永不").clicked() {
+                self.timeout_input_ms = 2_147_483_647;
+            }
+            ui.label(RichText::new(timeout_label(self.timeout_input_ms)).weak());
             if ui.button("套用逾時").clicked() {
-                if let Some(job) = make_shell(adb_opt.clone(), serial_opt.clone(), format!("settings put system screen_off_timeout {}", self.timeout_input.saturating_mul(1000)), ActionKind::Display, "套用螢幕逾時") {
+                let ms = self.timeout_input_ms;
+                if let Some(job) = make_shell(
+                    adb_opt.clone(),
+                    serial_opt.clone(),
+                    format!("settings put system screen_off_timeout {ms}"),
+                    ActionKind::Display,
+                    "套用螢幕逾時",
+                ) {
                     action = Some(job);
                 }
             }
@@ -1299,6 +1425,151 @@ impl GaojiApp {
         }
         if let Some(c) = confirm_req {
             self.confirm = Some(c);
+        }
+    }
+
+    fn ui_scripts(&mut self, ui: &mut egui::Ui) {
+        let serial_opt = self.selected_serial.clone();
+        let adb_opt = self.adb_resolved.clone();
+        let can = adb_opt.is_some() && serial_opt.is_some();
+        let mut run_script = false;
+        let mut quick_job: Option<Job> = None;
+
+        ui.horizontal(|ui| {
+            ui.heading("腳本與模擬");
+            if self.script_busy {
+                ui.spinner();
+                ui.label("腳本執行中…");
+            }
+            if self.input_busy {
+                ui.spinner();
+                ui.label("輸入指令執行中…");
+            }
+        });
+        if !can {
+            ui.label("請先連接裝置，或到「設定」確認 adb 路徑有效。");
+            return;
+        }
+        ui.add_space(4.0);
+        ui.label(RichText::new("控機腳本（每行一條 adb shell 指令；# 開頭為註解，逐條執行）").strong());
+        ui.add(
+            egui::TextEdit::multiline(&mut self.script_text)
+                .code_editor()
+                .desired_rows(9)
+                .desired_width(f32::INFINITY),
+        );
+        ui.horizontal(|ui| {
+            ui.label("指令間隔（毫秒）");
+            ui.add(egui::DragValue::new(&mut self.script_delay_ms).speed(50).range(0..=5000));
+            if ui.add_enabled(!self.script_busy, egui::Button::new("執行腳本")).clicked() {
+                run_script = true;
+            }
+            if ui
+                .add_enabled(!self.script_busy && !self.script_output.is_empty(), egui::Button::new("清空輸出"))
+                .clicked()
+            {
+                self.script_output.clear();
+            }
+        });
+        if run_script {
+            if let (Some(adb), Some(s)) = (adb_opt.clone(), serial_opt.clone()) {
+                self.script_busy = true;
+                let script = self.script_text.clone();
+                let delay_ms = self.script_delay_ms as u64;
+                self.submit(Job::Script {
+                    adb,
+                    serial: s,
+                    script,
+                    delay_ms,
+                });
+            }
+        }
+        ui.add_space(6.0);
+        ui.label(RichText::new("輸出").strong());
+        ui.add(
+            egui::TextEdit::multiline(&mut self.script_output)
+                .code_editor()
+                .desired_rows(8)
+                .desired_width(f32::INFINITY)
+                .interactive(false),
+        );
+
+        ui.add_space(8.0);
+        ui.separator();
+        ui.label(RichText::new("按鍵模擬（input keyevent）").strong());
+        ui.horizontal_wrapped(|ui| {
+            let locked = self.input_busy;
+            for (label, code) in [
+                ("首頁", 3),
+                ("返回", 4),
+                ("最近任務", 187),
+                ("電源", 26),
+                ("音量 +", 24),
+                ("音量 -", 25),
+                ("靜音", 91),
+                ("Enter", 66),
+            ] {
+                if ui.add_enabled(!locked, egui::Button::new(label)).clicked() {
+                    if let (Some(adb), Some(s)) = (adb_opt.clone(), serial_opt.clone()) {
+                        quick_job = Some(Job::Shell {
+                            adb,
+                            serial: s,
+                            cmd: format!("input keyevent {code}"),
+                            kind: ActionKind::Other,
+                            label: format!("按鍵 {label}"),
+                        });
+                    }
+                }
+            }
+        });
+
+        ui.add_space(8.0);
+        ui.label(RichText::new("觸控模擬（input tap / swipe）").strong());
+        ui.horizontal(|ui| {
+            ui.label("X");
+            ui.add(egui::DragValue::new(&mut self.tap_x).range(0..=4000));
+            ui.label("Y");
+            ui.add(egui::DragValue::new(&mut self.tap_y).range(0..=4000));
+            if ui.add_enabled(!self.input_busy, egui::Button::new("點擊")).clicked() {
+                if let (Some(adb), Some(s)) = (adb_opt.clone(), serial_opt.clone()) {
+                    quick_job = Some(Job::Shell {
+                        adb,
+                        serial: s,
+                        cmd: format!("input tap {} {}", self.tap_x, self.tap_y),
+                        kind: ActionKind::Other,
+                        label: "觸控點擊".to_string(),
+                    });
+                }
+            }
+        });
+        ui.horizontal(|ui| {
+            ui.label("X1");
+            ui.add(egui::DragValue::new(&mut self.swipe_x1).range(0..=4000));
+            ui.label("Y1");
+            ui.add(egui::DragValue::new(&mut self.swipe_y1).range(0..=4000));
+            ui.label("X2");
+            ui.add(egui::DragValue::new(&mut self.swipe_x2).range(0..=4000));
+            ui.label("Y2");
+            ui.add(egui::DragValue::new(&mut self.swipe_y2).range(0..=4000));
+            ui.label("時間(ms)");
+            ui.add(egui::DragValue::new(&mut self.swipe_ms).range(50..=3000));
+            if ui.add_enabled(!self.input_busy, egui::Button::new("滑動")).clicked() {
+                if let (Some(adb), Some(s)) = (adb_opt.clone(), serial_opt.clone()) {
+                    quick_job = Some(Job::Shell {
+                        adb,
+                        serial: s,
+                        cmd: format!(
+                            "input swipe {} {} {} {} {}",
+                            self.swipe_x1, self.swipe_y1, self.swipe_x2, self.swipe_y2, self.swipe_ms
+                        ),
+                        kind: ActionKind::Other,
+                        label: "觸控滑動".to_string(),
+                    });
+                }
+            }
+        });
+        if let Some(job) = quick_job {
+            self.submit(job);
         }
     }
 
@@ -1518,6 +1789,9 @@ impl GaojiApp {
         ui.label("• 電池資訊與模擬設定（可還原）");
         ui.label("• 截圖（exec-out screencap -p）與預覽");
         ui.label("• ADB shell 終端");
+        ui.label("• 控機腳本：多行 shell 指令依序執行、可設定間隔");
+        ui.label("• 按鍵與觸控模擬：首頁／返回／電源／音量鍵、tap／swipe");
+        ui.label("• 快速重啟：系統／Bootloader／Recovery／EDL／關機");
     }
 }
 

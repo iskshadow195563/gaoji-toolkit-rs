@@ -1,4 +1,4 @@
-# v0.2.0 驗證紀錄
+# v0.3.0 驗證紀錄
 
 日期：2026-12-31（Asia/Hong_Kong）
 環境：Windows 11（x64）、Rust 1.98、Redmi Note 10 Pro（Android 13）USB、SDK adb 37.0.3。
@@ -9,9 +9,9 @@
 cargo test --locked
 ```
 
-結果：**10 個單元測試 + 10 個整合測試全部通過（20 passed, 0 failed）**。
+結果：**11 個單元測試 + 12 個整合測試全部通過（23 passed, 0 failed）**。
 
-- 單元測試：`adb.rs` 命令建構確認不經 `cmd.exe`、CPU 頻率 kHz→MHz 換算、明確不存在的自訂 adb 路徑被拒絕、套件名稱驗證；`model.rs` 裝置／getprop／電池（忽略 Max charging voltage）／wm override／套件解析；`jobs.rs` 的 `RequestTracker` 世代過濾（只接受每主題最新請求、切換裝置時丟棄所有裝置主題）。
+- 單元測試：`adb.rs` 命令建構確認不經 `cmd.exe`、CPU 頻率 kHz→MHz 換算、明確不存在的自訂 adb 路徑被拒絕、套件名稱驗證；`model.rs` 裝置／getprop／電池（忽略 Max charging voltage）／wm override／套件解析、螢幕逾時 `2147483647 ms` →「永不（系統最大值）」；`jobs.rs` 的 `RequestTracker` 世代過濾（只接受每主題最新請求、切換裝置時丟棄所有裝置主題、adb 失效時全部失效）。
 - 假 adb 整合測試（`tests/adb_integration.rs`，使用 `src/bin/fake-adb.rs`）：
   - `reads_use_direct_adb_and_parse_overview`：確認 `devices -l`、`-s FAKE123 shell getprop/wm size/wm density/dumpsys battery`、`scaling_cur_freq` 的精確參數，且日誌沒有 `cmd.exe`／`/c`。
   - `cpu_frequency_table_job_reports_core_and_serial`：`CpuTable` 任務傳遞 core 與 serial，命令為 `cpu2/cpufreq/scaling_available_frequencies`。
@@ -21,6 +21,9 @@ cargo test --locked
   - `failed_install_is_reported_and_bad_package_is_rejected_before_pm_path`：安裝失敗原文回傳；`../evil` 被拒且不會執行 `pm path`。
   - `screenshot_job_writes_png_and_decodes_rgba`：假 adb 串流 2×3 PNG → `Job::Screenshot` 寫檔、解碼成 RGBA、事件帶 serial。
   - `reboot_job_passes_mode_and_serial`：`-s FAKE123 reboot recovery` 與 `-s FAKE123 reboot`。
+  - `script_job_runs_lines_in_order_and_stops_on_first_error`：多行腳本依序執行、略過 `#` 註解、遇錯停止且不執行後續指令、完整記錄每個指令與錯誤。
+  - `display_state_preserves_never_timeout_ms`：`settings get system screen_off_timeout` = 2147483647 時回傳值不被截斷／改寫。
+  - `package_display_and_battery_writes_pass_exact_arguments` 另含 `input keyevent 3`、`input tap 540 1200`、`input swipe 540 1800 540 600 300` 的參數驗證。
   - `timeout_kills_child_and_never_reaches_marker`：子程序延遲 1500 ms；1 秒逾時後回傳 `Err("逾時")`；等待 900 ms 後 marker 不存在（子程序被 kill_on_drop 終止）。
   - `missing_fake_adb_binary_is_an_error_not_silence`。
 
@@ -47,26 +50,29 @@ PASS display state read
 PASS screenshot event serial
 PASS screenshot PNG file on disk
 PASS screenshot decoded to RGBA
-screenshot: 1080x2400, 15580 bytes
+screenshot: 1080x2400, 247217 bytes
 PASS extract_apk writes a non-empty file
 extract_apk: ... com.android.shell.apk ... (176809 bytes)
 PASS battery set level applied and read back
 battery set level 42: out="" readback=Some(42)
 PASS battery reset restores real level
-battery reset: out="" readback=Some(61) original=Some(61)
+battery reset: out="" readback=Some(65) original=Some(65)
 PASS settings put animation scale (idempotent) read back
 window_animation_scale kept at 1.0
 SELFTEST_DEVICE: PASS
 ```
 
-限制：`--selftest-device` 不會在真機執行停用、卸載、清除資料、安裝 APK 或重啟（避免破壞使用者手機資料）；這些以第 1 節的假 adb 整合測試驗證精確參數、成功與失敗輸出。真機只做唯讀 + 可還原寫入（電池模擬後 `dumpsys battery reset` 還原 61%；動畫縮放寫回原值 1.0）。
+限制：`--selftest-device` 不會在真機執行停用、卸載、清除資料、安裝 APK 或重啟（避免破壞使用者手機資料）；這些以第 1 節的假 adb 整合測試驗證精確參數、成功與失敗輸出。真機只做唯讀 + 可還原寫入（電池模擬後 `dumpsys battery reset` 還原實際電量；動畫縮放寫回原值 1.0）。
 
 ## 3. GUI 冒煙測試
 
 - `scripts/gui_smoke.py`：release exe 啟動，首個可見視窗 **0.26 s**，PrintWindow 截圖成功。
 - 在 release GUI 實際點擊「讀取 CPU 頻率」按鈕後顯示 8 個核心：`CPU0: 1250 MHz … CPU7: 2032 MHz`（截圖存於本機 `target/gui_smoke_cpu.png`，未提交以免帶入裝置序號）。
 - CPU 頻率表（core0）由 `--selftest-device` 真機讀取驗證。
-- 在 release GUI 實際點擊「截圖」分頁 →「擷取螢幕」：`target/release/screenshots/screenshot.png` 產生，視窗內出現圖片預覽（測試時手機螢幕關閉所以預覽為黑色 1080×2400），狀態列顯示「截圖已儲存」；證明 GUI 的截圖預覽路徑端到端可用。
+- 在 release GUI 實際點擊「截圖」分頁 →「擷取螢幕」：`target/release/screenshots/screenshot.png` 產生，視窗內顯示 1080×2400 的手機畫面預覽；狀態列顯示「截圖已儲存」與完整路徑；證明 GUI 的截圖預覽路徑端到端可用。
+- 螢幕逾時修正：release GUI 的「顯示與系統」頁在真機（目前值 2147483647 ms）顯示「目前 永不（系統最大值）」、輸入框為 `2147483647` 毫秒並有「設為永不」按鈕，不再被 clamp 成 1800 秒；按下套用時會以目前輸入值 2147483647 產生 `settings put system screen_off_timeout 2147483647`（與目前值相同，不改變行為）。
+- 腳本分頁：release GUI 實際按「執行腳本」，真機輸出顯示 `$ getprop ro.product.model` → `M2104K10AC`、`$ wm size` → `Physical size: 1080x2400`，狀態列顯示「腳本執行完成」。
+- 狀態列修正：觸發截圖儲存後，長路徑訊息在獨立第一行完整顯示，第二行左側 adb 路徑、右側「背景工作 0」，不再被覆蓋或重疊。
 
 ## 4. 乾淨 checkout 的 CI 等效驗證
 
