@@ -72,6 +72,8 @@ struct Settings {
     start_tab: String,
     theme_num: u8,
     show_android10: bool,
+    mi_safe_debug: bool,
+    show_always_free_diag: bool,
 }
 
 impl Default for Settings {
@@ -91,6 +93,8 @@ impl Default for Settings {
             start_tab: String::new(),
             theme_num: 3,
             show_android10: true,
+            mi_safe_debug: false,
+            show_always_free_diag: true,
         }
     }
 }
@@ -278,6 +282,10 @@ pub struct GaojiApp {
     wireless_busy: bool,
     theme_cycle_pos: u8,
     android10_checked: bool,
+    mi_notice_checked: bool,
+    diag_started: Instant,
+    free_notice_checked: bool,
+    show_free_notice: bool,
     batch_dialog: Option<BatchDialog>,
     system_uninstall: Option<SystemUninstallFlow>,
     show_screenshot_window: bool,
@@ -527,6 +535,10 @@ impl GaojiApp {
             wireless_busy: false,
             theme_cycle_pos: 0,
             android10_checked: false,
+            mi_notice_checked: false,
+            diag_started: Instant::now(),
+            free_notice_checked: false,
+            show_free_notice: false,
             batch_dialog: None,
             system_uninstall: None,
             show_screenshot_window: false,
@@ -768,6 +780,7 @@ impl GaojiApp {
         self.foreground_next = None;
         self.wireless_busy = false;
         self.android10_checked = false;
+        self.mi_notice_checked = false;
         self.confirm = None;
         self.batch_dialog = None;
         self.system_uninstall = None;
@@ -865,6 +878,76 @@ impl GaojiApp {
             });
             self.settings.show_android10 = false;
             let _ = save_settings(&self.settings);
+        }
+    }
+
+    fn maybe_show_mi_notice(&mut self) {
+        if self.mi_notice_checked {
+            return;
+        }
+        let Some(overview) = self.overview.as_ref() else {
+            return;
+        };
+        self.mi_notice_checked = true;
+        if original_ops::is_xiaomi_brand(&overview.brand) && !self.settings.mi_safe_debug {
+            self.batch_dialog = Some(BatchDialog {
+                title: "小米手机注意事项".to_string(),
+                message: "MIUI或HyperOS系统还需打开USB调试（安全设置），USB安装，才可使用本工具全部功能！"
+                    .to_string(),
+                log_path: None,
+            });
+        }
+        // The original marks this flag after the first device-data read even
+        // for non-Xiaomi devices.
+        self.settings.mi_safe_debug = true;
+        let _ = save_settings(&self.settings);
+    }
+
+    fn tick_free_notice(&mut self, ctx: &egui::Context) {
+        if self.free_notice_checked {
+            return;
+        }
+        let elapsed = self.diag_started.elapsed();
+        if elapsed >= Duration::from_secs(10) {
+            self.free_notice_checked = true;
+            if self.settings.show_always_free_diag {
+                self.show_free_notice = true;
+            }
+        } else {
+            let remaining = Duration::from_secs(10)
+                .saturating_sub(elapsed)
+                .min(Duration::from_secs(1));
+            ctx.request_repaint_after(remaining.max(Duration::from_millis(50)));
+        }
+    }
+
+    fn free_notice_window(&mut self, ctx: &egui::Context) {
+        if !self.show_free_notice {
+            return;
+        }
+        let mut open = true;
+        let mut accepted = false;
+        egui::Window::new("本工具永久免费，谨防倒卖！")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .default_width(420.0)
+            .show(ctx, |ui| {
+                ui.label("点击【我了解这是免费软件】查看官网与作者主页，且下次不再提示");
+                ui.add_space(10.0);
+                if ui.button("我了解这是免费软件").clicked() {
+                    accepted = true;
+                }
+            });
+        if accepted {
+            let _ = script_gen::open_url("https://www.jamcz.com");
+            let _ = script_gen::open_url("https://space.bilibili.com/251013709");
+            self.settings.show_always_free_diag = false;
+            let _ = save_settings(&self.settings);
+            self.show_free_notice = false;
+        } else if !open {
+            self.show_free_notice = false;
         }
     }
 
@@ -4461,15 +4544,18 @@ impl eframe::App for GaojiApp {
         }
         self.tick_battery_stats(ctx);
         self.tick_foreground(ctx);
+        self.tick_free_notice(ctx);
         self.maybe_load_tab();
         self.top_panel(ctx);
         self.nav_panel(ctx);
         self.maybe_show_android10_notice();
+        self.maybe_show_mi_notice();
         self.central_panel(ctx);
         self.script_helper_windows(ctx);
         self.batch_dialog_window(ctx);
         self.uninstall_warning_window(ctx);
         self.screenshot_window(ctx);
+        self.free_notice_window(ctx);
         self.status_panel(ctx);
         self.confirm_dialog(ctx);
         if self.pending > 0 {

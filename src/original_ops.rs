@@ -240,6 +240,11 @@ pub fn theme_palette(theme: u8) -> ThemePalette {
     }
 }
 
+pub fn is_xiaomi_brand(brand: &str) -> bool {
+    let brand = brand.to_lowercase();
+    brand.contains("redmi") || brand.contains("xiaomi") || brand.contains("blackshark")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -388,5 +393,14 @@ mod tests {
         assert_eq!(t5.primary, [166, 152, 1]);
         assert_eq!(t5.accent, [34, 87, 254]);
         assert_eq!(theme_palette(99), t3);
+    }
+
+    #[test]
+    fn xiaomi_brand_matching_covers_redmi_xiaomi_and_blackshark() {
+        assert!(is_xiaomi_brand("Redmi"));
+        assert!(is_xiaomi_brand("Xiaomi"));
+        assert!(is_xiaomi_brand("blackshark"));
+        assert!(!is_xiaomi_brand("Google"));
+        assert!(!is_xiaomi_brand(""));
     }
 }
