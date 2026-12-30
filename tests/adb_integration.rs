@@ -399,8 +399,8 @@ async fn display_state_preserves_never_timeout_ms() {
         json!({}),
     );
     let st = h.client().display_state("FAKE123").await.unwrap();
-    assert_eq!(st.screen_timeout_ms, 2_147_483_647);
-    assert_eq!(timeout_label(st.screen_timeout_ms), "永不（系統最大值）");
+    assert_eq!(st.screen_timeout_ms, Some(2_147_483_647));
+    assert_eq!(timeout_label(st.screen_timeout_ms.unwrap()), "永不（系統最大值）");
     assert_eq!(st.font_scale, 1.15);
     assert_eq!(st.window_scale, 0.5);
     assert_eq!(st.transition_scale, 0.75);
@@ -465,4 +465,34 @@ async fn script_job_runs_lines_in_order_and_stops_on_first_error() {
         other => panic!("expected script error, got {other:?}"),
     }
     assert!(!h2.log_text().contains("echo never"));
+}
+
+
+#[tokio::test]
+async fn display_state_marks_unparseable_timeout_as_unknown_not_zero() {
+    let h = battery(
+        vec![
+            rule("settings get system font_scale", "1.0\r\n"),
+            rule("settings get global window_animation_scale", "1.0\r\n"),
+            rule("settings get global transition_animation_scale", "1.0\r\n"),
+            rule("settings get global animator_duration_scale", "1.0\r\n"),
+            rule("settings get system screen_off_timeout", "null\r\n"),
+        ],
+        json!({}),
+    );
+    let st = h.client().display_state("FAKE123").await.unwrap();
+    assert_eq!(st.screen_timeout_ms, None, "null/non-numeric timeout must be unknown, not 0");
+
+    let h2 = battery(
+        vec![
+            rule("settings get system font_scale", "1.0\r\n"),
+            rule("settings get global window_animation_scale", "1.0\r\n"),
+            rule("settings get global transition_animation_scale", "1.0\r\n"),
+            rule("settings get global animator_duration_scale", "1.0\r\n"),
+            rule("settings get system screen_off_timeout", "not-a-number\r\n"),
+        ],
+        json!({}),
+    );
+    let st2 = h2.client().display_state("FAKE123").await.unwrap();
+    assert_eq!(st2.screen_timeout_ms, None);
 }

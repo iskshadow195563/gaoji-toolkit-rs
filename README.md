@@ -24,7 +24,7 @@ Rust 版的對應設計：
 
 > 實測環境：Windows 11、Redmi Note 10 Pro（Android 13）USB 連線、SDK adb 37.0.3。`--diagnose` 量到：概覽 143 ms、第三方套件 49 個 241 ms、顯示設定 117 ms、截圖 647 ms。以上為同機量測，非跨機器 benchmark。
 
-## 功能（v0.3.0）
+## 功能（v0.3.1）
 
 - **設備概覽**：品牌、型號、Android 版本、API、ABI、SoC、解析度、密度、序列號、建置編號、Fingerprint、電池摘要；多裝置下拉切換；快速重啟（系統／Bootloader／Recovery／EDL（9008）／關機，皆有確認對話框）。
 - **CPU 頻率**：按需讀取各核心目前頻率（`scaling_cur_freq`，MHz）；點擊某個核心顯示該核心的可用頻率表（`scaling_available_frequencies`）。沒有常駐輪詢執行緒。
@@ -35,6 +35,13 @@ Rust 版的對應設計：
 - **腳本與模擬（v0.3.0）**：多行 `adb shell` 腳本逐條執行、可設定指令間隔、遇錯停止並保留完整輸出；按鍵模擬（首頁／返回／最近任務／電源／音量／靜音／Enter）與觸控模擬（`input tap`／`input swipe`）。
 - **ADB 終端**：直接執行 `adb -s <裝置> shell <指令>`，顯示輸出、可清空。
 - **設定**：自訂 `adb.exe` 路徑或自動偵測、深色／淺色模式、設定檔位置。
+
+## v0.3.1 修正
+
+- **移除失敗自動重試迴圈**：Display／Packages／Battery 初次自動載入失敗後以 `RetryLatch` 鎖定，不再每幀重送 adb；只有按手動重試按鈕或重新進入該分頁才再送一次。假 adb GUI 實測：進入顯示頁失敗後 4.8 秒內 settings get 呼叫數維持 1。
+- **顯示頁避免誤寫**：顯示設定成功讀取前整個套用表單不顯示（只顯示「表單已停用」提示）；`screen_off_timeout` 無法解析（`null`／非數字）時為未知 `Option::None`，不再轉成 0，該逾時欄位停用套用。
+- **終端／腳本輸出截尾安全**：改以 `trim_output_tail` 找合法 UTF-8 字元邊界再截尾，多位元組中文不會 panic。
+- **只允許在線裝置**：裝置下拉只列 `state == device` 的裝置；`can_operate` 要求選中裝置在線，offline／unauthorized 不可操作。
 
 ## v0.3.0 修正與新增
 
@@ -66,7 +73,7 @@ cargo run -- --diagnose
 cargo run -- --selftest-device
 ```
 
-`cargo test` 包含 11 個單元測試（命令建構、解析器、CPU 頻率換算、adb 路徑驗證、請求世代追蹤、螢幕逾時「永不」保留）與 12 個假 adb 整合測試（精確參數、失敗輸出、逾時終止、截圖檔案、APK 提取、安裝、重啟、CPU 頻率與頻率表、腳本執行／遇錯停止、輸入模擬參數、永不逾時回填）。假 adb 由 `src/bin/fake-adb.rs` 編譯，只作為測試替身，不會進入 Release 的 `gaoji-toolkit.exe`。
+`cargo test` 包含 14 個單元測試（命令建構、解析器、CPU 頻率換算、adb 路徑驗證、請求世代追蹤、螢幕逾時「永不」保留、未知逾時、輸出截尾 UTF-8 邊界、失敗重試鎖定、在線裝置判斷）與 13 個假 adb 整合測試（精確參數、失敗輸出、逾時終止、截圖檔案、APK 提取、安裝、重啟、CPU 頻率與頻率表、腳本執行／遇錯停止、輸入模擬參數、逾時永不／未知回填）。假 adb 由 `src/bin/fake-adb.rs` 編譯，只作為測試替身，不會進入 Release 的 `gaoji-toolkit.exe`。
 
 需求：Rust 1.80+（本專案以 1.98 編譯）。Windows 上用 MSVC 或 GNU 工具鏈皆可；GitHub Actions 使用 `windows-latest` 預設 MSVC。
 

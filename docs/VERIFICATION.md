@@ -1,4 +1,4 @@
-# v0.3.0 驗證紀錄
+# v0.3.1 驗證紀錄
 
 日期：2026-12-31（Asia/Hong_Kong）
 環境：Windows 11（x64）、Rust 1.98、Redmi Note 10 Pro（Android 13）USB、SDK adb 37.0.3。
@@ -9,9 +9,9 @@
 cargo test --locked
 ```
 
-結果：**11 個單元測試 + 12 個整合測試全部通過（23 passed, 0 failed）**。
+結果：**14 個單元測試 + 13 個整合測試全部通過（27 passed, 0 failed）**。
 
-- 單元測試：`adb.rs` 命令建構確認不經 `cmd.exe`、CPU 頻率 kHz→MHz 換算、明確不存在的自訂 adb 路徑被拒絕、套件名稱驗證；`model.rs` 裝置／getprop／電池（忽略 Max charging voltage）／wm override／套件解析、螢幕逾時 `2147483647 ms` →「永不（系統最大值）」；`jobs.rs` 的 `RequestTracker` 世代過濾（只接受每主題最新請求、切換裝置時丟棄所有裝置主題、adb 失效時全部失效）。
+- 單元測試：`adb.rs` 命令建構確認不經 `cmd.exe`、CPU 頻率 kHz→MHz 換算、明確不存在的自訂 adb 路徑被拒絕、套件名稱驗證；`model.rs` 裝置／getprop／電池（忽略 Max charging voltage）／wm override／套件解析、螢幕逾時 `2147483647 ms` →「永不（系統最大值）」、未知逾時 `None`、`trim_output_tail` 多位元組中文截尾保持合法 UTF-8；`jobs.rs` 的 `RequestTracker` 世代過濾（只接受每主題最新請求、切換裝置時丟棄所有裝置主題、adb 失效時全部失效）；`ui.rs` 的 `RetryLatch`／`auto_load_needed` 失敗鎖定（手動重試或重新進入分頁才解除）與在線裝置判斷（offline／unauthorized／不存在 → 不可操作）。
 - 假 adb 整合測試（`tests/adb_integration.rs`，使用 `src/bin/fake-adb.rs`）：
   - `reads_use_direct_adb_and_parse_overview`：確認 `devices -l`、`-s FAKE123 shell getprop/wm size/wm density/dumpsys battery`、`scaling_cur_freq` 的精確參數，且日誌沒有 `cmd.exe`／`/c`。
   - `cpu_frequency_table_job_reports_core_and_serial`：`CpuTable` 任務傳遞 core 與 serial，命令為 `cpu2/cpufreq/scaling_available_frequencies`。
@@ -23,6 +23,7 @@ cargo test --locked
   - `reboot_job_passes_mode_and_serial`：`-s FAKE123 reboot recovery` 與 `-s FAKE123 reboot`。
   - `script_job_runs_lines_in_order_and_stops_on_first_error`：多行腳本依序執行、略過 `#` 註解、遇錯停止且不執行後續指令、完整記錄每個指令與錯誤。
   - `display_state_preserves_never_timeout_ms`：`settings get system screen_off_timeout` = 2147483647 時回傳值不被截斷／改寫。
+  - `display_state_marks_unparseable_timeout_as_unknown_not_zero`：`null`／非數字 → `None`，不是 0。
   - `package_display_and_battery_writes_pass_exact_arguments` 另含 `input keyevent 3`、`input tap 540 1200`、`input swipe 540 1800 540 600 300` 的參數驗證。
   - `timeout_kills_child_and_never_reaches_marker`：子程序延遲 1500 ms；1 秒逾時後回傳 `Err("逾時")`；等待 900 ms 後 marker 不存在（子程序被 kill_on_drop 終止）。
   - `missing_fake_adb_binary_is_an_error_not_silence`。
@@ -73,6 +74,9 @@ SELFTEST_DEVICE: PASS
 - 螢幕逾時修正：release GUI 的「顯示與系統」頁在真機（目前值 2147483647 ms）顯示「目前 永不（系統最大值）」、輸入框為 `2147483647` 毫秒並有「設為永不」按鈕，不再被 clamp 成 1800 秒；按下套用時會以目前輸入值 2147483647 產生 `settings put system screen_off_timeout 2147483647`（與目前值相同，不改變行為）。
 - 腳本分頁：release GUI 實際按「執行腳本」，真機輸出顯示 `$ getprop ro.product.model` → `M2104K10AC`、`$ wm size` → `Physical size: 1080x2400`，狀態列顯示「腳本執行完成」。
 - 狀態列修正：觸發截圖儲存後，長路徑訊息在獨立第一行完整顯示，第二行左側 adb 路徑、右側「背景工作 0」，不再被覆蓋或重疊。
+- **v0.3.1 失敗鎖定實測**：用假 adb（settings get 回傳 error: permission denied）啟動 release GUI，點入「顯示與系統」：0.6 秒後日誌有 8 行（devices + overview 4 條 + display 3 條，其中 settings get 1 次），之後每 0.6 秒取樣到 4.8 秒仍維持 8 行／settings get 1 次，證明失敗後沒有自動重試迴圈；GUI 顯示「尚未成功讀取顯示設定；為避免誤寫，套用表單已停用。請按『重新讀取』取得目前值。」且整個套用表單未出現。
+- **v0.3.1 顯示未知逾時**：真機/假 adb 測試 `null` 與 `not-a-number` 都回傳 `None`，不是 0；真機 2147483647 仍為「永不（系統最大值）」。
+- **v0.3.1 多字節輸出截尾**：單元測試以 `"中".repeat(70_000)`（210,000 bytes）截到 100,001 bytes，結果 99,999 bytes 且全部字元合法（不會 panic）。
 
 ## 4. 乾淨 checkout 的 CI 等效驗證
 
@@ -85,7 +89,7 @@ cargo test --locked
 cargo build --release --locked
 ```
 
-在 GitHub 遠端 `main` 的乾淨 clone（程式碼 commit `166cafe`，v0.3.0）上實際執行：`cargo test --locked` → 11 個單元測試 + 12 個整合測試全部通過（23 passed, 0 failed）；`cargo build --release --locked` → Finished release，產物 `target/release/gaoji-toolkit.exe` 3,842,560 bytes。完整紀錄見本機 `target/evidence/clean-checkout.txt`。
+在 GitHub 遠端 `main` 的乾淨 clone（v0.3.1）上實際執行：`cargo test --locked` → 14 個單元測試 + 13 個整合測試全部通過（27 passed, 0 failed）；`cargo build --release --locked` → Finished release，產物 `target/release/gaoji-toolkit.exe`。完整紀錄見本機 `target/evidence/clean-checkout.txt`。
 
 ## 5. GitHub Actions 排程狀況（2026-12-31）
 

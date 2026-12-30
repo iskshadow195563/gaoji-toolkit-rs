@@ -141,7 +141,7 @@ impl AdbClient {
             window_scale: parse_float(&win).unwrap_or(1.0),
             transition_scale: parse_float(&trans).unwrap_or(1.0),
             animator_scale: parse_float(&anim).unwrap_or(1.0),
-            screen_timeout_ms: timeout.trim().parse().unwrap_or(0),
+            screen_timeout_ms: parse_timeout_ms(&timeout),
         })
     }
 

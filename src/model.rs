@@ -86,7 +86,7 @@ pub struct DisplayState {
     pub window_scale: f32,
     pub transition_scale: f32,
     pub animator_scale: f32,
-    pub screen_timeout_ms: u32,
+    pub screen_timeout_ms: Option<u32>,
 }
 
 pub fn parse_devices(text: &str) -> Vec<Device> {
@@ -206,6 +206,24 @@ pub fn parse_packages(text: &str) -> Vec<String> {
 
 pub fn parse_float(text: &str) -> Option<f32> {
     text.trim().parse::<f32>().ok()
+}
+
+pub fn parse_timeout_ms(text: &str) -> Option<u32> {
+    text.trim().parse::<u32>().ok()
+}
+
+/// Keep a suffix of at most `keep_bytes` bytes without ever cutting inside a
+/// multi-byte UTF-8 character. Used for terminal/script output truncation;
+/// slicing at `len - n` directly can panic when n lands mid-character (CJK).
+pub fn trim_output_tail(s: &mut String, keep_bytes: usize) {
+    if s.len() <= keep_bytes {
+        return;
+    }
+    let mut start = s.len() - keep_bytes;
+    while start < s.len() && !s.is_char_boundary(start) {
+        start += 1;
+    }
+    s.drain(..start);
 }
 
 /// Human-readable screen timeout. Android uses INT32_MAX (2147483647 ms) for
@@ -330,6 +348,25 @@ mod tests {
         assert_eq!(timeout_label(2_147_483_647), "永不（系統最大值）");
         assert_eq!(timeout_label(30_000), "30.0 秒");
         assert_eq!(timeout_label(90_000), "90.0 秒（1.5 分）");
+        assert_eq!(parse_timeout_ms("2147483647"), Some(2_147_483_647));
+        assert_eq!(parse_timeout_ms("null"), None);
+        assert_eq!(parse_timeout_ms("not-a-number"), None);
+        assert_eq!(parse_timeout_ms(""), None);
+    }
+
+    #[test]
+    fn output_tail_truncation_keeps_valid_utf8_boundaries() {
+        // 3-byte characters: len=210000; keep 100001 → naive start=109999 is
+        // inside a character (109999 % 3 == 1). Must advance to 110001.
+        let mut s = "中".repeat(70_000);
+        trim_output_tail(&mut s, 100_001);
+        assert_eq!(s.len(), 99_999);
+        assert!(s.chars().all(|c| c == '中'));
+        assert!(std::str::from_utf8(s.as_bytes()).is_ok());
+
+        let mut ascii = "a".repeat(250_000);
+        trim_output_tail(&mut ascii, 100_000);
+        assert_eq!(ascii.len(), 100_000);
     }
 
     #[test]

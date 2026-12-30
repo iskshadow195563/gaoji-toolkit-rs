@@ -1,6 +1,6 @@
 use crate::adb::{detect_adb, resolve_adb_setting, PackageFilter};
 use crate::jobs::{job_topic, run_request, ActionKind, Event, Job, Request, RequestTracker, Response};
-use crate::model::{timeout_label, Device, DeviceOverview, DisplayState};
+use crate::model::{timeout_label, trim_output_tail, Device, DeviceOverview, DisplayState};
 use eframe::egui::{self, Color32, RichText};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -80,6 +80,35 @@ struct ConfirmRequest {
     job: Job,
 }
 
+/// Prevents an automatic tab load from retrying forever after a failure.
+/// A failed auto-load stays latched until the user presses a manual retry
+/// button or leaves and re-enters the tab.
+#[derive(Clone, Copy, Debug, Default)]
+struct RetryLatch {
+    failed: bool,
+}
+
+impl RetryLatch {
+    fn allows_auto(&self) -> bool {
+        !self.failed
+    }
+    fn on_failure(&mut self) {
+        self.failed = true;
+    }
+    fn on_success(&mut self) {
+        self.failed = false;
+    }
+    fn on_manual_retry(&mut self) {
+        self.failed = false;
+    }
+    fn on_enter_tab(&mut self) {
+        self.failed = false;
+    }
+    fn reset(&mut self) {
+        self.failed = false;
+    }
+}
+
 pub struct GaojiApp {
     settings: Settings,
     job_tx: tokio::sync::mpsc::UnboundedSender<Request>,
@@ -93,6 +122,9 @@ pub struct GaojiApp {
     devices: Vec<Device>,
     devices_loading: bool,
     selected_serial: Option<String>,
+    overview_retry: RetryLatch,
+    display_retry: RetryLatch,
+    packages_retry: RetryLatch,
     tab: Tab,
     overview: Option<DeviceOverview>,
     overview_loading: bool,
@@ -108,7 +140,7 @@ pub struct GaojiApp {
     win_anim_input: f32,
     trans_anim_input: f32,
     animator_anim_input: f32,
-    timeout_input_ms: u32,
+    timeout_input_ms: Option<u32>,
     package_busy: bool,
     input_busy: bool,
     packages: Vec<String>,
@@ -235,6 +267,9 @@ impl GaojiApp {
             devices: Vec::new(),
             devices_loading: false,
             selected_serial: None,
+            overview_retry: RetryLatch::default(),
+            display_retry: RetryLatch::default(),
+            packages_retry: RetryLatch::default(),
             tab: Tab::Overview,
             overview: None,
             overview_loading: false,
@@ -250,7 +285,7 @@ impl GaojiApp {
             win_anim_input: 1.0,
             trans_anim_input: 1.0,
             animator_anim_input: 1.0,
-            timeout_input_ms: 60_000,
+            timeout_input_ms: None,
             package_busy: false,
             input_busy: false,
             packages: Vec::new(),
@@ -323,8 +358,12 @@ impl GaojiApp {
         }
     }
 
+    fn selected_device_online(&self) -> bool {
+        selected_is_online(&self.devices, self.selected_serial.as_deref())
+    }
+
     fn can_operate(&self) -> bool {
-        self.adb_resolved.is_some() && self.selected_serial.is_some()
+        self.adb_resolved.is_some() && self.selected_device_online()
     }
 
     fn refresh_devices(&mut self) {
@@ -342,25 +381,37 @@ impl GaojiApp {
     }
 
     fn load_overview(&mut self) {
+        if !self.can_operate() {
+            return;
+        }
         let (Some(adb), Some(serial)) = (self.adb_resolved.clone(), self.selected_serial.clone()) else {
             return;
         };
+        self.overview_retry.on_manual_retry();
         self.overview_loading = true;
         self.submit(Job::Overview { adb, serial });
     }
 
     fn load_display(&mut self) {
+        if !self.can_operate() {
+            return;
+        }
         let (Some(adb), Some(serial)) = (self.adb_resolved.clone(), self.selected_serial.clone()) else {
             return;
         };
+        self.display_retry.on_manual_retry();
         self.display_loading = true;
         self.submit(Job::Display { adb, serial });
     }
 
     fn load_packages(&mut self) {
+        if !self.can_operate() {
+            return;
+        }
         let (Some(adb), Some(serial)) = (self.adb_resolved.clone(), self.selected_serial.clone()) else {
             return;
         };
+        self.packages_retry.on_manual_retry();
         self.packages_loading = true;
         self.packages_loaded = false;
         self.submit(Job::Packages {
@@ -371,6 +422,9 @@ impl GaojiApp {
     }
 
     fn load_cpu_freq(&mut self) {
+        if !self.can_operate() {
+            return;
+        }
         let (Some(adb), Some(serial)) = (self.adb_resolved.clone(), self.selected_serial.clone()) else {
             return;
         };
@@ -380,6 +434,9 @@ impl GaojiApp {
     }
 
     fn load_cpu_table(&mut self, core: u32) {
+        if !self.can_operate() {
+            return;
+        }
         let (Some(adb), Some(serial)) = (self.adb_resolved.clone(), self.selected_serial.clone()) else {
             return;
         };
@@ -398,6 +455,9 @@ impl GaojiApp {
         self.cpu_table_loading = false;
         self.display = None;
         self.display_loading = false;
+        self.overview_retry.reset();
+        self.display_retry.reset();
+        self.packages_retry.reset();
         self.packages.clear();
         self.packages_loading = false;
         self.packages_loaded = false;
@@ -415,22 +475,22 @@ impl GaojiApp {
     }
 
     fn maybe_load_tab(&mut self) {
-        if self.selected_serial.is_none() {
+        if !self.can_operate() {
             return;
         }
         match self.tab {
             Tab::Display => {
-                if self.display.is_none() && !self.display_loading {
+                if auto_load_needed(self.display.is_some(), self.display_loading, &self.display_retry) {
                     self.load_display();
                 }
             }
             Tab::Apps => {
-                if !self.packages_loaded && !self.packages_loading {
+                if auto_load_needed(self.packages_loaded, self.packages_loading, &self.packages_retry) {
                     self.load_packages();
                 }
             }
             Tab::Battery => {
-                if self.overview.is_none() && !self.overview_loading {
+                if auto_load_needed(self.overview.is_some(), self.overview_loading, &self.overview_retry) {
                     self.load_overview();
                 }
             }
@@ -483,11 +543,15 @@ impl GaojiApp {
                     self.overview_loading = false;
                     match result {
                         Ok(ov) => {
+                            self.overview_retry.on_success();
                             self.battery_level_input = ov.battery.level.unwrap_or(80).min(100);
                             self.battery_temp_input = ov.battery.temperature_c.unwrap_or(30.0);
                             self.overview = Some(ov);
                         }
-                        Err(e) => self.set_error(format!("讀取裝置資訊失敗：{e}")),
+                        Err(e) => {
+                            self.overview_retry.on_failure();
+                            self.set_error(format!("讀取裝置資訊失敗：{e}"));
+                        }
                     }
                 }
             }
@@ -520,6 +584,7 @@ impl GaojiApp {
                     self.display_loading = false;
                     match result {
                         Ok(state) => {
+                            self.display_retry.on_success();
                             self.size_input = state.wm_size.clone();
                             self.density_input = state.wm_density.clone();
                             self.font_input = state.font_scale;
@@ -529,7 +594,10 @@ impl GaojiApp {
                             self.timeout_input_ms = state.screen_timeout_ms;
                             self.display = Some(state);
                         }
-                        Err(e) => self.set_error(format!("讀取顯示設定失敗：{e}")),
+                        Err(e) => {
+                            self.display_retry.on_failure();
+                            self.set_error(format!("讀取顯示設定失敗：{e}"));
+                        }
                     }
                 }
             }
@@ -538,12 +606,16 @@ impl GaojiApp {
                     self.packages_loading = false;
                     match result {
                         Ok(pkgs) => {
+                            self.packages_retry.on_success();
                             self.packages = pkgs;
                             self.packages_loaded = true;
                             self.selected_pkg = None;
                             self.set_status(format!("已載入 {} 個套件", self.packages.len()));
                         }
-                        Err(e) => self.set_error(format!("讀取套件清單失敗：{e}")),
+                        Err(e) => {
+                            self.packages_retry.on_failure();
+                            self.set_error(format!("讀取套件清單失敗：{e}"));
+                        }
                     }
                 }
             }
@@ -559,8 +631,7 @@ impl GaojiApp {
                             self.terminal_busy = false;
                             self.terminal_output.push_str(&format!("$ {label}\n{msg}\n\n"));
                             if self.terminal_output.len() > 200_000 {
-                                let tail = self.terminal_output.split_off(self.terminal_output.len() - 100_000);
-                                self.terminal_output = tail;
+                                trim_output_tail(&mut self.terminal_output, 100_000);
                             }
                         }
                         ActionKind::Package => {
@@ -657,8 +728,7 @@ impl GaojiApp {
                     }
                 }
                 if self.script_output.len() > 400_000 {
-                    let tail = self.script_output.split_off(self.script_output.len() - 200_000);
-                    self.script_output = tail;
+                    trim_output_tail(&mut self.script_output, 200_000);
                 }
             }
             Event::Reboot { serial, result } => {
@@ -687,22 +757,23 @@ impl GaojiApp {
                     Some(s) => self
                         .devices
                         .iter()
-                        .find(|d| &d.serial == s)
+                        .find(|d| &d.serial == s && d.is_online())
                         .map(|d| format!("{}　{}", d.display_model(), d.serial))
-                        .unwrap_or_else(|| s.clone()),
+                        .unwrap_or_else(|| "未連接裝置".to_string()),
                     None => "未連接裝置".to_string(),
                 };
                 egui::ComboBox::from_id_salt("device_selector")
                     .selected_text(selected_text)
                     .width(320.0)
                     .show_ui(ui, |ui| {
-                        if self.devices.is_empty() {
-                            ui.label("（無）");
-                        }
-                        for d in &self.devices {
-                            let state = if d.state == "device" { "在線" } else { d.state.as_str() };
-                            let label = format!("{} [{}] {}", d.display_model(), d.serial, state);
+                        let mut any = false;
+                        for d in self.devices.iter().filter(|d| d.is_online()) {
+                            any = true;
+                            let label = format!("{} [{}] 在線", d.display_model(), d.serial);
                             ui.selectable_value(&mut chosen, Some(d.serial.clone()), label);
+                        }
+                        if !any {
+                            ui.label("（沒有在線裝置）");
                         }
                     });
                 if ui.button("重新整理").clicked() {
@@ -750,6 +821,12 @@ impl GaojiApp {
             });
         if new_tab != self.tab {
             self.tab = new_tab;
+            match new_tab {
+                Tab::Display => self.display_retry.on_enter_tab(),
+                Tab::Apps => self.packages_retry.on_enter_tab(),
+                Tab::Battery => self.overview_retry.on_enter_tab(),
+                _ => {}
+            }
             self.maybe_load_tab();
         }
     }
@@ -999,8 +1076,8 @@ impl GaojiApp {
         let mut install_clicked = false;
 
         ui.heading("應用管理");
-        if serial_opt.is_none() || adb_opt.is_none() {
-            ui.label("請先連接裝置，或到「設定」確認 adb 路徑有效。");
+        if !self.can_operate() || serial_opt.is_none() || adb_opt.is_none() {
+            ui.label("請先連接在線裝置，或到「設定」確認 adb 路徑有效。");
             return;
         }
         let locked = self.package_busy || self.packages_loading || self.confirm.is_some();
@@ -1219,6 +1296,7 @@ impl GaojiApp {
     fn ui_display(&mut self, ui: &mut egui::Ui) {
         let serial_opt = self.selected_serial.clone();
         let adb_opt = self.adb_resolved.clone();
+        let can = self.can_operate();
         let mut reload = false;
         let mut action: Option<Job> = None;
         let mut confirm_req: Option<ConfirmRequest> = None;
@@ -1235,30 +1313,34 @@ impl GaojiApp {
         if reload {
             self.load_display();
         }
-        if serial_opt.is_none() || adb_opt.is_none() {
-            ui.label("請先連接裝置，或到「設定」確認 adb 路徑有效。");
+        if !can || serial_opt.is_none() || adb_opt.is_none() {
+            ui.label("請先連接在線裝置，或到「設定」確認 adb 路徑有效。");
             return;
         }
         ui.add_space(6.0);
-        if let Some(st) = self.display.clone() {
-            egui::Frame::group(ui.style()).show(ui, |ui| {
-                egui::Grid::new("display_now")
-                    .num_columns(2)
-                    .spacing([24.0, 6.0])
-                    .striped(true)
-                    .show(ui, |ui| {
-                        kv(ui, "目前解析度", &st.wm_size);
-                        kv(ui, "目前密度", &format!("{} dpi", st.wm_density));
-                        kv(ui, "字體縮放", &format!("{:.2}x", st.font_scale));
-                        kv(ui, "視窗動畫", &format!("{:.2}x", st.window_scale));
-                        kv(ui, "過渡動畫", &format!("{:.2}x", st.transition_scale));
-                        kv(ui, "Animator 時長", &format!("{:.2}x", st.animator_scale));
-                        kv(ui, "螢幕逾時", &timeout_label(st.screen_timeout_ms));
-                    });
-            });
-        } else {
-            ui.label("按「重新讀取」取得目前顯示設定。");
-        }
+        let Some(st) = self.display.clone() else {
+            ui.label("尚未成功讀取顯示設定；為避免誤寫，套用表單已停用。請按「重新讀取」取得目前值。");
+            return;
+        };
+        egui::Frame::group(ui.style()).show(ui, |ui| {
+            egui::Grid::new("display_now")
+                .num_columns(2)
+                .spacing([24.0, 6.0])
+                .striped(true)
+                .show(ui, |ui| {
+                    kv(ui, "目前解析度", &st.wm_size);
+                    kv(ui, "目前密度", &format!("{} dpi", st.wm_density));
+                    kv(ui, "字體縮放", &format!("{:.2}x", st.font_scale));
+                    kv(ui, "視窗動畫", &format!("{:.2}x", st.window_scale));
+                    kv(ui, "過渡動畫", &format!("{:.2}x", st.transition_scale));
+                    kv(ui, "Animator 時長", &format!("{:.2}x", st.animator_scale));
+                    let timeout_text = st
+                        .screen_timeout_ms
+                        .map(timeout_label)
+                        .unwrap_or_else(|| "未知（無法解析）".to_string());
+                    kv(ui, "螢幕逾時", &timeout_text);
+                });
+        });
 
         ui.add_space(12.0);
         ui.label(RichText::new("解析度").strong());
@@ -1327,26 +1409,30 @@ impl GaojiApp {
         });
         ui.horizontal(|ui| {
             ui.label("螢幕逾時（毫秒）");
-            ui.add(
-                egui::DragValue::new(&mut self.timeout_input_ms)
-                    .speed(1000)
-                    .range(15_000..=2_147_483_647),
-            );
-            if ui.button("設為永不").clicked() {
-                self.timeout_input_ms = 2_147_483_647;
-            }
-            ui.label(RichText::new(timeout_label(self.timeout_input_ms)).weak());
-            if ui.button("套用逾時").clicked() {
-                let ms = self.timeout_input_ms;
-                if let Some(job) = make_shell(
-                    adb_opt.clone(),
-                    serial_opt.clone(),
-                    format!("settings put system screen_off_timeout {ms}"),
-                    ActionKind::Display,
-                    "套用螢幕逾時",
-                ) {
-                    action = Some(job);
+            if let Some(ms) = self.timeout_input_ms.as_mut() {
+                ui.add(
+                    egui::DragValue::new(ms)
+                        .speed(1000)
+                        .range(15_000..=2_147_483_647),
+                );
+                if ui.button("設為永不").clicked() {
+                    *ms = 2_147_483_647;
                 }
+                ui.label(RichText::new(timeout_label(*ms)).weak());
+                if ui.button("套用逾時").clicked() {
+                    let value = *ms;
+                    if let Some(job) = make_shell(
+                        adb_opt.clone(),
+                        serial_opt.clone(),
+                        format!("settings put system screen_off_timeout {value}"),
+                        ActionKind::Display,
+                        "套用螢幕逾時",
+                    ) {
+                        action = Some(job);
+                    }
+                }
+            } else {
+                ui.label("未知（無法解析，已停用套用）");
             }
         });
 
@@ -1376,8 +1462,8 @@ impl GaojiApp {
         if refresh {
             self.load_overview();
         }
-        if serial_opt.is_none() || adb_opt.is_none() {
-            ui.label("請先連接裝置，或到「設定」確認 adb 路徑有效。");
+        if !self.can_operate() || serial_opt.is_none() || adb_opt.is_none() {
+            ui.label("請先連接在線裝置，或到「設定」確認 adb 路徑有效。");
             return;
         }
         let bat = self.overview.as_ref().map(|o| o.battery.clone()).unwrap_or_default();
@@ -1431,7 +1517,7 @@ impl GaojiApp {
     fn ui_scripts(&mut self, ui: &mut egui::Ui) {
         let serial_opt = self.selected_serial.clone();
         let adb_opt = self.adb_resolved.clone();
-        let can = adb_opt.is_some() && serial_opt.is_some();
+        let can = self.can_operate();
         let mut run_script = false;
         let mut quick_job: Option<Job> = None;
 
@@ -1576,7 +1662,7 @@ impl GaojiApp {
     fn ui_screenshot(&mut self, ui: &mut egui::Ui) {
         let serial_opt = self.selected_serial.clone();
         let adb_opt = self.adb_resolved.clone();
-        let can_capture = adb_opt.is_some() && serial_opt.is_some();
+        let can_capture = self.can_operate();
         let mut capture = false;
         ui.heading("截圖");
         ui.add_space(4.0);
@@ -1621,7 +1707,7 @@ impl GaojiApp {
     fn ui_terminal(&mut self, ui: &mut egui::Ui) {
         let serial_opt = self.selected_serial.clone();
         let adb_opt = self.adb_resolved.clone();
-        let can_run = adb_opt.is_some() && serial_opt.is_some();
+        let can_run = self.can_operate();
         let mut run = false;
         ui.heading("ADB 終端");
         ui.label(RichText::new("直接執行 adb -s <裝置> shell <指令>，輸出會顯示在下方。").weak());
@@ -1795,6 +1881,16 @@ impl GaojiApp {
     }
 }
 
+fn auto_load_needed(loaded: bool, loading: bool, latch: &RetryLatch) -> bool {
+    !loaded && !loading && latch.allows_auto()
+}
+
+fn selected_is_online(devices: &[Device], selected: Option<&str>) -> bool {
+    selected
+        .map(|s| devices.iter().any(|d| d.serial == s && d.is_online()))
+        .unwrap_or(false)
+}
+
 fn valid_size(s: &str) -> bool {
     let Some((w, h)) = s.split_once('x').or_else(|| s.split_once('X')) else {
         return false;
@@ -1829,5 +1925,42 @@ impl eframe::App for GaojiApp {
         if self.pending > 0 {
             ctx.request_repaint_after(Duration::from_millis(120));
         }
+    }
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn retry_latch_blocks_auto_until_manual_retry_or_reenter() {
+        let mut latch = RetryLatch::default();
+        assert!(auto_load_needed(false, false, &latch));
+        assert!(!auto_load_needed(false, true, &latch), "loading must prevent a duplicate request");
+        latch.on_failure();
+        assert!(!latch.allows_auto(), "auto tab load must stay latched after a failure");
+        assert!(!auto_load_needed(false, false, &latch));
+        latch.on_manual_retry();
+        assert!(auto_load_needed(false, false, &latch));
+        latch.on_failure();
+        latch.on_enter_tab();
+        assert!(auto_load_needed(false, false, &latch));
+        latch.on_failure();
+        latch.on_success();
+        assert!(auto_load_needed(false, false, &latch));
+        assert!(!auto_load_needed(true, false, &latch), "already loaded data must not auto-refetch");
+    }
+
+    #[test]
+    fn offline_or_unauthorized_selection_is_not_operable() {
+        let devices = crate::model::parse_devices(
+            "List of devices attached\r\nONLINE1\tdevice\r\nOFFLINE1\toffline\r\nUNAUTH1\tunauthorized\r\n",
+        );
+        assert!(selected_is_online(&devices, Some("ONLINE1")));
+        assert!(!selected_is_online(&devices, Some("OFFLINE1")));
+        assert!(!selected_is_online(&devices, Some("UNAUTH1")));
+        assert!(!selected_is_online(&devices, Some("MISSING")));
+        assert!(!selected_is_online(&devices, None));
     }
 }
