@@ -36,8 +36,7 @@ Rust 版的對應設計：
 - **ADB 終端**：可輸入完整 `adb` 命令（`adb devices`、`adb -s ... shell ...` 等）直接執行主機 adb；未以 `adb` 開頭時自動視為 `adb shell` 指令；可設定執行前清空輸出／執行後清空輸入。
 - **軟體設定擴充**：允許降級安裝（`install -r -d`）、ADB 終端清空選項、預設啟動頁選擇。
 - **截圖**：`adb exec-out screencap -p`，儲存 PNG 並在視窗內預覽。
-- **腳本與模擬（v0.3.0）**：多行 `adb shell` 腳本逐條執行、可設定指令間隔、遇錯停止並保留完整輸出；按鍵模擬（首頁／返回／最近任務／電源／音量／靜音／Enter）與觸控模擬（`input tap`／`input swipe`）。
-- **ADB 終端**：直接執行 `adb -s <裝置> shell <指令>`，顯示輸出、可清空。
+- **控機腳本（原版 .bat 工作流）**：以 `<exeDir>\Script\*.bat` 為單位選擇、新建、刷新與編輯；輔助視窗「腳本控制／系統控制／軟體控制／按鍵模擬／觸摸模擬」把原版命令片段插入目前游標或取代選區，支援「自動延時」1 秒區塊；「保存并运行」以 UTF-8 無 BOM、CRLF 寫回並交給 Windows `cmd.exe` 執行。片段模板逐字保留原版的尾隨空格、`choice /t`、`goto` 迴圈標籤、`input text`、`screencap`、keyevent 164、長按同點 `input swipe`，以及 `Recovery/Fastboot` 不帶 `-s` 與「显秒」誤用開關等行為。
 - **設定**：自訂 `adb.exe` 路徑或自動偵測、深色／淺色模式、設定檔位置。
 
 ## v0.4.0 新增（1:1 復刻進行中）
@@ -46,7 +45,8 @@ Rust 版的對應設計：
 - 電池模擬補齊 AC／USB／無線充電與非充電，新增電池自動統計 CSV 與可選充電功率記錄（`com.jamcz.powerdumper`）。
 - ADB 終端可執行完整主機 adb 命令（含引號解析），兼容原本以 shell 指令輸入的方式。
 - 軟體設定新增允許降級安裝、ADB 終端清空輸入／輸出、預設啟動頁。
-- 本版仍在補齊原版 1:1 功能中；輔助腳本產生器（按鍵／觸控／軟體／系統控制／新建腳本）、完整設定項與應用圖示等尚在進行。
+- 重做「控机脚本」分頁為原版 `.bat` 檔案工作流：`Script` 目錄清單、選取載入、新建模板（名稱／作者／時間）、原版五個片段生成器、自動延時、選區取代語義、UTF-8 無 BOM／CRLF 存檔、`cmd.exe` 新控制台執行；首次進入提示 `assHelp` 並開啟原版 B 站教程連結。
+- 本版仍在補齊原版 1:1 功能中；完整設定項、應用圖示／中文名稱、Google 套件管理、無級調節等尚在進行。
 
 ## v0.3.1 修正
 
@@ -85,7 +85,7 @@ cargo run -- --diagnose
 cargo run -- --selftest-device
 ```
 
-`cargo test` 包含 16 個單元測試與 16 個假 adb 整合測試（命令建構、解析器、CPU 頻率換算、adb 路徑驗證、請求世代追蹤、逾時、UTF-8 截尾、失敗重試鎖定、在線裝置判斷、狀態欄黑名單、系統介面解析、電池取樣、降級安裝、主機 ADB 命令、腳本執行、輸入模擬、寫入參數與失敗輸出等）。假 adb 由 `src/bin/fake-adb.rs` 編譯，只作為測試替身，不會進入 Release 的 `gaoji-toolkit.exe`。
+`cargo test` 包含 25 個單元測試與 16 個假 adb 整合測試（命令建構、解析器、CPU 頻率換算、adb 路徑驗證、請求世代追蹤、逾時、UTF-8 截尾、失敗重試鎖定、在線裝置判斷、狀態欄黑名單、系統介面解析、電池取樣、降級安裝、主機 ADB 命令、腳本執行、輸入模擬、寫入參數、原版 `.bat` 模板／片段精確字串、選區取代、CRLF、ScriptStore 與 `cmd.exe` 執行等）。假 adb 由 `src/bin/fake-adb.rs` 編譯，只作為測試替身，不會進入 Release 的 `gaoji-toolkit.exe`。
 
 需求：Rust 1.80+（本專案以 1.98 編譯）。Windows 上用 MSVC 或 GNU 工具鏈皆可；GitHub Actions 使用 `windows-latest` 預設 MSVC。
 

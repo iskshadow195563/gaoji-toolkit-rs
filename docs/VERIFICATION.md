@@ -9,7 +9,7 @@
 cargo test --locked
 ```
 
-結果：**16 個單元測試 + 16 個整合測試全部通過（32 passed, 0 failed）**。
+結果：**25 個單元測試 + 16 個整合測試全部通過（41 passed, 0 failed）**。
 
 - 單元測試：`adb.rs` 命令建構確認不經 `cmd.exe`、CPU 頻率 kHz→MHz 換算、明確不存在的自訂 adb 路徑被拒絕、套件名稱驗證；`model.rs` 裝置／getprop／電池（忽略 Max charging voltage）／wm override／套件解析、螢幕逾時 `2147483647 ms` →「永不（系統最大值）」、未知逾時 `None`、`trim_output_tail` 多位元組中文截尾保持合法 UTF-8；`jobs.rs` 的 `RequestTracker` 世代過濾（只接受每主題最新請求、切換裝置時丟棄所有裝置主題、adb 失效時全部失效）；`ui.rs` 的 `RetryLatch`／`auto_load_needed` 失敗鎖定（手動重試或重新進入分頁才解除）與在線裝置判斷（offline／unauthorized／不存在 → 不可操作）。
 - 假 adb 整合測試（`tests/adb_integration.rs`，使用 `src/bin/fake-adb.rs`）：
@@ -78,6 +78,9 @@ SELFTEST_DEVICE: PASS
 - **v0.3.1 顯示未知逾時**：真機/假 adb 測試 `null` 與 `not-a-number` 都回傳 `None`，不是 0；真機 2147483647 仍為「永不（系統最大值）」。
 - **v0.3.1 多字節輸出截尾**：單元測試以 `"中".repeat(70_000)`（210,000 bytes）截到 100,001 bytes，結果 99,999 bytes 且全部字元合法（不會 panic）。
 - **v0.4.0 新增**：SystemUi 解析與圖示黑名單 roundtrip、電池取樣（含功率）、安裝降級 `-r -d`、主機 `adb` 命令參數、腳本執行與輸入模擬整合測試；release GUI 已實際打開「系統介面」分頁載入真機設定（截圖 `target/gui_systemui.png`）。
+- **v0.4.0 控機腳本（.bat 工作流）**：
+  - 9 個 `script_gen` 單元測試逐字驗證原版模板與片段：新建腳本模板、6 個 keySimu 片段（含 `keyevent 3 ` 尾隨空格、164 靜音、手機端 `screencap -p /sdcard/screen.png`）、runCtl 自訂延時與 `If %n%==6 goto  nn` 迴圈、4 個軟體控制片段、5 個系統控制片段（Recovery/Fastboot 無 `-s`、`adb reboot fastboot`）、觸控點擊／長按／滑動、指針座標兩空格命令、AutoDelay 固定區塊；另驗證選區取代／游標插入與多位元組字元索引、CRLF 正規化、ScriptStore 清單／讀寫／UTF-8 無 BOM／拒絕路徑穿越／拒絕覆寫、以及實際呼叫 Windows `cmd.exe` 執行含空格與中文檔名的 `.bat`。
+  - 假 adb release GUI 端到端（`target/script_gui_test.py`，本機產物不提交）：載入 `demo.bat` → 勾選「自动延时」→ 按鍵模擬「主页」→ 編輯區末尾出現 `adb -s FAKE123 shell input keyevent 3 `／`echo 模拟主页键` ＋ `choice /t 1 /d y /n >nul ` 區塊 → 按「保存并运行」→ 檔案以 CRLF 寫回、狀態列顯示「已启动」、`.bat` 內 `echo run_ok>"...marker.txt"` 實際產生 marker。另一個 `select.bat` 先按 Ctrl+A 全選再插入「返回」片段，寫回檔案**只剩** `adb -s FAKE123 shell input keyevent 4 `／`echo 返回键`，證明 GUI 使用取代選區而非固定附加檔尾。截圖：`target/gui_script_inserted.png`、`target/gui_script_saved.png`、`target/gui_script_replaced.png`。
 
 ## 4. 乾淨 checkout 的 CI 等效驗證
 

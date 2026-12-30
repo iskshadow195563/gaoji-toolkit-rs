@@ -595,7 +595,7 @@ Main (WinForms, MaterialSkin)
 | `SoftSimu_Click` | `6290-6293` | `softSimu2Gen.Show()` |
 | `TabPage6_Click` | `7080-7082` | 空方法 |
 | `Main_Load2` | `4930-4934` | 設 `Height=580; Width=xpkjWidth`（與 TabPage6 無直接關聯） |
-| `Main` 左下選單對應「控机脚本」 | `7070-7072` | `defPage = 6`（即 `MaterialTabControl1.SelectedIndex = 6`，不是 5；原版 TabPage 編號與索引請以實際 Tab 順序為準，這裡明確是 `case 6`） |
+| `DSPI_SelectedIndexChanged` 比對頁籤名稱「控机脚本」 | `Main.cs:7043-7078`；`7070-7072` | `defPage = 6`（即 `MaterialTabControl1.SelectedIndex = 6`，不是 5；`TabPage6` 在 `MaterialTabControl1.Controls` 中的順序見 `7470`；這裡明確是 `case 6`） |
 
 **進入 TabPage6（`Main.cs:4999-5021`）逐步**：
 
@@ -824,8 +824,8 @@ struct Settings {
 ### 6.4 其他分頁的相關現況
 
 - **ADB 終端**（`ui_terminal`，`2176-2241`）：輸入完整 adb 命令（`adb devices`、`adb -s <serial> shell getprop ...`）時用 `split_command_line` 後走 `Job::AdbCommand`；不是 `adb` 開頭時自動當 `adb shell` 子命令（`Job::Shell`）。`settings.clear_output` → 執行前清空輸出（`2204-2206`）；`settings.clear_input` → 成功/失敗後清空輸入（`827-829`、`863-865`）。**已對齊原版 `clearO`/`clearI` 的語義**（命名不同：Rust `clear_output` = 執行前清空輸出，對應原版 `clearO`；Rust `clear_input` = 完成後清空輸入，對應原版 `clearI`）。
-- **應用管理**（`ui_apps`，`1176` 起）：啟動（`monkey -p <pkg> -c android.intent.category.LAUNCHER 1`，`1276`）、強制停止（`am force-stop <pkg>`，`1287`）、啟用/停用（`pm disable-user --user 0`，`1311`）、卸載（`pm uninstall --user 0` / `pm uninstall`，`1335/1347`）、清除資料、提取 APK、安裝 APK（可 `-d`，`1495`）。**但都是立即執行，不是插入腳本**；無 `am start -n` 任意 activity。
-- **顯示與系統**（`1140-1174`）：快速重啟：系統（`""`）、Bootloader（`"bootloader"`）、Recovery（`"recovery"`）、EDL（`"edl"`）、關機（`"-p"`），`adb -s <serial> reboot [mode]`；**沒有 `adb reboot fastboot`（線刷/Fastboot）按鈕**；Recovery 是帶 `-s` 的（原版 `sysCtl2Gen` 的 Recovery 不帶 `-s`）。
+- **應用管理**（`ui_apps`，`1280` 起）：啟動（`monkey -p <pkg> -c android.intent.category.LAUNCHER 1`，`1380`）、強制停止（`am force-stop <pkg>`，`1391`）、啟用/停用（`pm disable-user --user 0`，`1415`）、卸載（`pm uninstall --user 0` / `pm uninstall`，`1439/1451`）、清除資料、提取 APK、安裝 APK（可 `-d`，`1495`）。**但都是立即執行，不是插入腳本**；無 `am start -n` 任意 activity。
+- **設備概覽的快速操作**（`1245-1263`；`ask_reboot` 在 `1266-1278`）：重啟系統（`""`）、Bootloader（`"bootloader"`）、Recovery（`"recovery"`）、EDL（`"edl"`）、關機（`"-p"`），`adb -s <serial> reboot [mode]`；**沒有 `adb reboot fastboot`（線刷/Fastboot）按鈕**；Recovery 是帶 `-s` 的（原版 `sysCtl2Gen` 的 Recovery 不帶 `-s`）。
 - **截圖**（`ui_screenshot`，`2131-2174`）：`adb exec-out screencap -p` 拉 PNG 到 PC，並顯示預覽；原版 `keySimu2Gen` 的「截屏」只是 `shell /system/bin/screencap -p /sdcard/screen.png`（存手機端，不拉回）。
 - **設定**：見 §6.2。
 - **尚無**：`LongMsgBox` 這種獨立長訊息表單（Rust 有 `confirm` modal 與錯誤列，但沒有 CPU 頻率/APK 資訊的通用彈窗）、`pushFilePath`（ADB push 接收路径）設定、`showInfo`、`assHelp`。
@@ -1083,8 +1083,8 @@ pub fn insert_at_selection(text: &mut String, selection: (usize, usize), snippet
 | `clear_output` 執行前 | `ui.rs:2204-2206` |
 | `ui_settings` | `ui.rs:2243-2374` |
 | `allow_downgrade` 用於安裝 | `ui.rs:1495` |
-| 快速重啟 | `ui.rs:1140-1174` |
-| 應用管理 | `ui.rs:1176` 起（monkey 1276、force-stop 1287、disable-user 1311、uninstall 1335/1347） |
+| 快速操作／重啟 | `ui.rs:1245-1263`；`ask_reboot` 1266-1278 |
+| 應用管理 | `ui.rs:1280` 起（monkey 1380、force-stop 1391、disable-user 1415、uninstall 1439/1451） |
 
 ### 11.4 常用命令格式（可複製）
 

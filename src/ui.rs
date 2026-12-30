@@ -1,6 +1,11 @@
 use crate::adb::{detect_adb, resolve_adb_setting, PackageFilter};
 use crate::jobs::{job_topic, run_request, ActionKind, Event, Job, Request, RequestTracker, Response};
 use crate::model::{timeout_label, trim_output_tail, Device, DeviceOverview, DisplayState, SystemUiState};
+use crate::script_gen::{
+    self, delay_fragment, input_text_fragment, key_fragment, loop_fragment, pointer_location_command,
+    replace_char_range, software_fragment, swipe_fragment, system_fragment, touch_fragment, KeySim,
+    SoftwareAction, SystemAction, TouchMode,
+};
 use eframe::egui::{self, Color32, RichText};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -13,7 +18,7 @@ const TABS: [(Tab, &str); 10] = [
     (Tab::Display, "顯示與系統"),
     (Tab::SystemUi, "系統介面"),
     (Tab::Battery, "電池"),
-    (Tab::Scripts, "腳本與模擬"),
+    (Tab::Scripts, "控机脚本"),
     (Tab::Screenshot, "截圖"),
     (Tab::Terminal, "ADB 終端"),
     (Tab::Settings, "設定"),
@@ -43,6 +48,7 @@ struct Settings {
     clear_input: bool,
     clear_output: bool,
     start_page: usize,
+    ass_help: bool,
 }
 
 impl Default for Settings {
@@ -54,6 +60,7 @@ impl Default for Settings {
             clear_input: false,
             clear_output: false,
             start_page: 0,
+            ass_help: false,
         }
     }
 }
@@ -222,17 +229,38 @@ pub struct GaojiApp {
     battery_stats_last_tick: Option<Instant>,
     battery_stats_record_power: bool,
     battery_stats_output: String,
+    script_dir: PathBuf,
+    script_files: Vec<String>,
+    script_selected: Option<String>,
     script_text: String,
-    script_output: String,
-    script_busy: bool,
-    script_delay_ms: u32,
-    tap_x: i32,
-    tap_y: i32,
-    swipe_x1: i32,
-    swipe_y1: i32,
-    swipe_x2: i32,
-    swipe_y2: i32,
-    swipe_ms: u32,
+    script_editor_selection: (usize, usize),
+    script_focus_pending: bool,
+    script_auto_delay: bool,
+    script_new_name: String,
+    script_new_author: String,
+    script_new_time: String,
+    show_new_script: bool,
+    show_key_sim: bool,
+    show_run_ctl: bool,
+    show_soft_sim: bool,
+    show_sys_ctl: bool,
+    show_touch_sim: bool,
+    show_ass_help: bool,
+    run_ctl_delay: String,
+    run_ctl_var: String,
+    run_ctl_count: String,
+    soft_action: usize,
+    soft_pkg: String,
+    sys_text: String,
+    touch_mode: usize,
+    touch_x: String,
+    touch_y: String,
+    touch_ms: String,
+    touch_x1: String,
+    touch_y1: String,
+    touch_x2: String,
+    touch_y2: String,
+    touch_swipe_ms: String,
     terminal_input: String,
     terminal_output: String,
     terminal_busy: bool,
@@ -327,6 +355,17 @@ impl GaojiApp {
             .unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
         let screenshot_dest = exe_dir.join("screenshots").join("screenshot.png").display().to_string();
         let apk_dest_dir = exe_dir.join("exports").display().to_string();
+        let script_dir = script_gen::default_script_dir();
+        let mut startup_script_error = script_gen::ensure_script_dir(&script_dir).err();
+        let script_files = match script_gen::list_scripts(&script_dir) {
+            Ok(files) => files,
+            Err(e) => {
+                if startup_script_error.is_none() {
+                    startup_script_error = Some(e);
+                }
+                Vec::new()
+            }
+        };
         let mut app = Self {
             settings,
             job_tx,
@@ -387,17 +426,38 @@ impl GaojiApp {
             battery_stats_last_tick: None,
             battery_stats_record_power: false,
             battery_stats_output: String::new(),
-            script_text: "# 每行一條 adb shell 指令；# 開頭為註解。\ngetprop ro.product.model\nwm size\n".to_string(),
-            script_output: String::new(),
-            script_busy: false,
-            script_delay_ms: 0,
-            tap_x: 540,
-            tap_y: 1200,
-            swipe_x1: 540,
-            swipe_y1: 1800,
-            swipe_x2: 540,
-            swipe_y2: 600,
-            swipe_ms: 300,
+            script_dir,
+            script_files,
+            script_selected: None,
+            script_text: "未选择脚本".to_string(),
+            script_editor_selection: (0, 0),
+            script_focus_pending: false,
+            script_auto_delay: false,
+            script_new_name: String::new(),
+            script_new_author: String::new(),
+            script_new_time: String::new(),
+            show_new_script: false,
+            show_key_sim: false,
+            show_run_ctl: false,
+            show_soft_sim: false,
+            show_sys_ctl: false,
+            show_touch_sim: false,
+            show_ass_help: false,
+            run_ctl_delay: String::new(),
+            run_ctl_var: "n".to_string(),
+            run_ctl_count: String::new(),
+            soft_action: 0,
+            soft_pkg: String::new(),
+            sys_text: String::new(),
+            touch_mode: 0,
+            touch_x: String::new(),
+            touch_y: String::new(),
+            touch_ms: String::new(),
+            touch_x1: String::new(),
+            touch_y1: String::new(),
+            touch_x2: String::new(),
+            touch_y2: String::new(),
+            touch_swipe_ms: String::new(),
             terminal_input: String::new(),
             terminal_output: String::new(),
             terminal_busy: false,
@@ -409,8 +469,13 @@ impl GaojiApp {
         };
         if app.adb_resolved.is_none() {
             app.set_error("找不到 adb.exe，請到「設定」指定 adb 路徑");
+        } else if let Some(e) = startup_script_error {
+            app.set_error(e);
         }
         app.refresh_devices();
+        if app.tab == Tab::Scripts {
+            app.enter_scripts_tab(&cc.egui_ctx);
+        }
         app
     }
 
@@ -571,8 +636,6 @@ impl GaojiApp {
         self.battery_stats_output.clear();
         self.package_busy = false;
         self.input_busy = false;
-        self.script_busy = false;
-        self.script_output.clear();
         self.terminal_busy = false;
         self.terminal_output.clear();
         self.confirm = None;
@@ -922,21 +985,13 @@ impl GaojiApp {
                 if self.selected_serial.as_deref() != Some(serial.as_str()) {
                     return;
                 }
-                self.script_busy = false;
                 match result {
-                    Ok(log) => {
-                        self.script_output.push_str(&log);
-                        self.script_output.push('\n');
+                    Ok(_log) => {
                         self.set_status("腳本執行完成");
                     }
                     Err(log_or_err) => {
-                        self.script_output.push_str(&log_or_err);
-                        self.script_output.push_str("\n\n");
-                        self.set_error("腳本執行失敗（詳見輸出）");
+                        self.set_error(format!("腳本執行失敗：{log_or_err}"));
                     }
-                }
-                if self.script_output.len() > 400_000 {
-                    trim_output_tail(&mut self.script_output, 200_000);
                 }
             }
             Event::Reboot { serial, result } => {
@@ -1034,6 +1089,7 @@ impl GaojiApp {
                 Tab::SystemUi => self.sysui_retry.on_enter_tab(),
                 Tab::Apps => self.packages_retry.on_enter_tab(),
                 Tab::Battery => self.overview_retry.on_enter_tab(),
+                Tab::Scripts => self.enter_scripts_tab(ctx),
                 _ => {}
             }
             self.maybe_load_tab();
@@ -1983,148 +2039,678 @@ impl GaojiApp {
         }
     }
 
-    fn ui_scripts(&mut self, ui: &mut egui::Ui) {
-        let serial_opt = self.selected_serial.clone();
-        let adb_opt = self.adb_resolved.clone();
-        let can = self.can_operate();
-        let mut run_script = false;
-        let mut quick_job: Option<Job> = None;
-
-        ui.horizontal(|ui| {
-            ui.heading("腳本與模擬");
-            if self.script_busy {
-                ui.spinner();
-                ui.label("腳本執行中…");
-            }
-            if self.input_busy {
-                ui.spinner();
-                ui.label("輸入指令執行中…");
-            }
-        });
-        if !can {
-            ui.label("請先連接裝置，或到「設定」確認 adb 路徑有效。");
-            return;
+    fn enter_scripts_tab(&mut self, ctx: &egui::Context) {
+        self.script_selected = None;
+        self.script_text = "未选择脚本".to_string();
+        self.script_focus_pending = false;
+        self.script_editor_selection = (0, 0);
+        self.set_script_cursor(ctx, 0);
+        self.refresh_script_files();
+        if !self.settings.ass_help {
+            self.show_ass_help = true;
+            let _ = script_gen::open_url("https://www.bilibili.com/video/BV1RS4y1D7zg/");
+            self.settings.ass_help = true;
+            let _ = save_settings(&self.settings);
         }
-        ui.add_space(4.0);
-        ui.label(RichText::new("控機腳本（每行一條 adb shell 指令；# 開頭為註解，逐條執行）").strong());
-        ui.add(
-            egui::TextEdit::multiline(&mut self.script_text)
-                .code_editor()
-                .desired_rows(9)
-                .desired_width(f32::INFINITY),
-        );
-        ui.horizontal(|ui| {
-            ui.label("指令間隔（毫秒）");
-            ui.add(egui::DragValue::new(&mut self.script_delay_ms).speed(50).range(0..=5000));
-            if ui.add_enabled(!self.script_busy, egui::Button::new("執行腳本")).clicked() {
-                run_script = true;
+    }
+
+    fn refresh_script_files(&mut self) {
+        match script_gen::list_scripts(&self.script_dir) {
+            Ok(files) => self.script_files = files,
+            Err(e) => self.set_error(e),
+        }
+    }
+
+    fn set_script_cursor(&mut self, ctx: &egui::Context, char_index: usize) {
+        let id = script_editor_id();
+        let mut state = egui::text_edit::TextEditState::load(ctx, id).unwrap_or_default();
+        state.cursor.set_char_range(Some(egui::text::CCursorRange::one(
+            egui::text::CCursor::new(char_index),
+        )));
+        state.store(ctx, id);
+        self.script_editor_selection = (char_index, char_index);
+    }
+
+    fn load_script_file(&mut self, ctx: &egui::Context, name: &str) {
+        match script_gen::read_script(&self.script_dir, name) {
+            Ok(text) => {
+                self.script_selected = Some(name.to_string());
+                self.script_text = text;
+                let end = self.script_text.chars().count();
+                self.set_script_cursor(ctx, end);
+                self.script_focus_pending = true;
+                self.set_status(format!("已載入腳本：{name}"));
             }
+            Err(e) => self.set_error(e),
+        }
+    }
+
+    fn insert_script_fragment(&mut self, ctx: &egui::Context, fragment: &str) -> bool {
+        if self.script_selected.is_none() {
+            self.set_error("请先选择脚本");
+            return false;
+        }
+        let (start, end) = self.script_editor_selection;
+        let (new_text, caret) = replace_char_range(&self.script_text, start, end, fragment);
+        self.script_text = new_text;
+        self.set_script_cursor(ctx, caret);
+        self.script_focus_pending = true;
+        true
+    }
+
+    fn save_and_run_script(&mut self) {
+        let Some(name) = self.script_selected.clone() else {
+            self.set_error("请先选择脚本");
+            return;
+        };
+        match script_gen::write_script(&self.script_dir, &name, &self.script_text)
+            .and_then(|path| script_gen::launch_bat(&path))
+        {
+            Ok(()) => self.set_status("已启动"),
+            Err(e) => self.set_error(e),
+        }
+    }
+
+    fn script_serial(&self) -> String {
+        self.selected_serial.clone().unwrap_or_default()
+    }
+
+    fn submit_pointer_location(&mut self, enable: bool) {
+        if let (Some(adb), Some(serial)) = (self.adb_resolved.clone(), self.selected_serial.clone()) {
+            let label = if enable {
+                "开启指针坐标"
+            } else {
+                "关闭指针坐标"
+            };
+            self.submit(Job::Shell {
+                adb,
+                serial,
+                cmd: pointer_location_command(enable),
+                kind: ActionKind::Other,
+                label: label.to_string(),
+            });
+        }
+    }
+
+    fn ui_scripts(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
+        let mut save_run = false;
+        ui.horizontal(|ui| {
+            ui.heading("自动化控机脚本");
             if ui
-                .add_enabled(!self.script_busy && !self.script_output.is_empty(), egui::Button::new("清空輸出"))
+                .add_enabled(self.script_selected.is_some(), egui::Button::new("保存并运行"))
                 .clicked()
             {
-                self.script_output.clear();
+                save_run = true;
             }
         });
-        if run_script {
-            if let (Some(adb), Some(s)) = (adb_opt.clone(), serial_opt.clone()) {
-                self.script_busy = true;
-                let script = self.script_text.clone();
-                let delay_ms = self.script_delay_ms as u64;
-                self.submit(Job::Script {
-                    adb,
-                    serial: s,
-                    script,
-                    delay_ms,
-                });
-            }
+        if save_run {
+            self.save_and_run_script();
         }
-        ui.add_space(6.0);
-        ui.label(RichText::new("輸出").strong());
-        ui.add(
-            egui::TextEdit::multiline(&mut self.script_output)
-                .code_editor()
-                .desired_rows(8)
-                .desired_width(f32::INFINITY)
-                .interactive(false),
-        );
-
-        ui.add_space(8.0);
-        ui.separator();
-        ui.label(RichText::new("按鍵模擬（input keyevent）").strong());
-        ui.horizontal_wrapped(|ui| {
-            let locked = self.input_busy;
-            for (label, code) in [
-                ("首頁", 3),
-                ("返回", 4),
-                ("最近任務", 187),
-                ("電源", 26),
-                ("音量 +", 24),
-                ("音量 -", 25),
-                ("靜音", 91),
-                ("Enter", 66),
-            ] {
-                if ui.add_enabled(!locked, egui::Button::new(label)).clicked() {
-                    if let (Some(adb), Some(s)) = (adb_opt.clone(), serial_opt.clone()) {
-                        quick_job = Some(Job::Shell {
-                            adb,
-                            serial: s,
-                            cmd: format!("input keyevent {code}"),
-                            kind: ActionKind::Other,
-                            label: format!("按鍵 {label}"),
+        ui.add_space(4.0);
+        let available_h = ui.available_height();
+        ui.horizontal_top(|ui| {
+            ui.allocate_ui_with_layout(
+                egui::vec2(236.0, available_h),
+                egui::Layout::top_down(egui::Align::Min),
+                |ui| {
+                    ui.set_width(236.0);
+                    egui::Frame::group(ui.style()).show(ui, |ui| {
+                        ui.set_width(220.0);
+                        ui.label(RichText::new("脚本选择").strong());
+                        ui.horizontal(|ui| {
+                            if ui.button("刷新").clicked() {
+                                self.refresh_script_files();
+                            }
+                            if ui.button("新建").clicked() {
+                                self.script_new_time = script_gen::now_local_datetime();
+                                self.show_new_script = true;
+                            }
                         });
+                        ui.separator();
+                        if self.script_files.is_empty() {
+                            ui.label(RichText::new("（Script 目录为空）").weak());
+                        }
+                        egui::ScrollArea::vertical()
+                            .id_salt("script_file_list")
+                            .max_height((available_h - 130.0).max(180.0))
+                            .show(ui, |ui| {
+                                for name in self.script_files.clone() {
+                                    let selected = self.script_selected.as_deref() == Some(name.as_str());
+                                    if ui
+                                        .add(egui::SelectableLabel::new(selected, &name))
+                                        .clicked()
+                                        && !selected
+                                    {
+                                        self.load_script_file(&ctx, &name);
+                                    }
+                                }
+                            });
+                    });
+                },
+            );
+            ui.add_space(8.0);
+            ui.separator();
+            ui.vertical(|ui| {
+                ui.set_min_width(ui.available_width());
+                egui::Frame::group(ui.style()).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.label(RichText::new("插入脚本").strong());
+                    let can_insert = self.script_selected.is_some();
+                    ui.horizontal_wrapped(|ui| {
+                        if ui
+                            .add_enabled(can_insert, egui::Button::new("脚本控制"))
+                            .clicked()
+                        {
+                            self.show_run_ctl = true;
+                        }
+                        if ui
+                            .add_enabled(can_insert, egui::Button::new("系统控制"))
+                            .clicked()
+                        {
+                            self.show_sys_ctl = true;
+                        }
+                        if ui
+                            .add_enabled(can_insert, egui::Button::new("软件控制"))
+                            .clicked()
+                        {
+                            self.show_soft_sim = true;
+                        }
+                        if ui
+                            .add_enabled(can_insert, egui::Button::new("按键模拟"))
+                            .clicked()
+                        {
+                            self.show_key_sim = true;
+                        }
+                        if ui
+                            .add_enabled(can_insert, egui::Button::new("触摸模拟"))
+                            .clicked()
+                        {
+                            self.show_touch_sim = true;
+                        }
+                        ui.add_enabled_ui(can_insert, |ui| {
+                            ui.checkbox(&mut self.script_auto_delay, "自动延时");
+                        });
+                    });
+                    ui.label(
+                        RichText::new(
+                            "“保存并运行”会把当前内容以 UTF-8 无 BOM 写回 Script 目录，并交给 Windows cmd.exe 执行。",
+                        )
+                        .small()
+                        .weak(),
+                    );
+                });
+                ui.add_space(4.0);
+                ui.label(RichText::new("脚本编辑区").strong());
+                if self.script_selected.is_some() {
+                    let output = egui::TextEdit::multiline(&mut self.script_text)
+                        .id(script_editor_id())
+                        .code_editor()
+                        .desired_rows(19)
+                        .desired_width(f32::INFINITY)
+                        .show(ui);
+                    if let Some(range) = output.cursor_range.as_ref() {
+                        let range = range.as_sorted_char_range();
+                        self.script_editor_selection = (range.start, range.end);
+                    }
+                    if self.script_focus_pending {
+                        output.response.request_focus();
+                        self.script_focus_pending = false;
+                    }
+                } else {
+                    let mut placeholder = "未选择脚本".to_string();
+                    ui.add_enabled(
+                        false,
+                        egui::TextEdit::multiline(&mut placeholder)
+                            .id(script_editor_id())
+                            .code_editor()
+                            .desired_rows(19)
+                            .desired_width(f32::INFINITY),
+                    );
+                }
+            });
+        });
+    }
+
+    fn script_helper_windows(&mut self, ctx: &egui::Context) {
+        self.window_ass_help(ctx);
+        self.window_new_script(ctx);
+        self.window_key_sim(ctx);
+        self.window_run_control(ctx);
+        self.window_software_control(ctx);
+        self.window_system_control(ctx);
+        self.window_touch_control(ctx);
+    }
+
+    fn window_ass_help(&mut self, ctx: &egui::Context) {
+        if !self.show_ass_help {
+            return;
+        }
+        let mut open = self.show_ass_help;
+        let mut close = false;
+        egui::Window::new("提示")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .default_width(320.0)
+            .show(ctx, |ui| {
+                ui.label("初次使用请观看视频教程");
+                ui.add_space(8.0);
+                if ui.button("去观看且不再提示").clicked() {
+                    close = true;
+                }
+            });
+        self.show_ass_help = open && !close;
+    }
+
+    fn window_new_script(&mut self, ctx: &egui::Context) {
+        if !self.show_new_script {
+            return;
+        }
+        let mut open = self.show_new_script;
+        let mut close = false;
+        egui::Window::new("新建脚本")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .default_width(360.0)
+            .show(ctx, |ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.script_new_name)
+                        .hint_text("名称")
+                        .desired_width(320.0),
+                );
+                ui.add_space(6.0);
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.script_new_author)
+                        .hint_text("作者")
+                        .desired_width(320.0),
+                );
+                ui.add_space(6.0);
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.script_new_time)
+                        .hint_text("时间")
+                        .desired_width(320.0),
+                );
+                ui.add_space(8.0);
+                if ui.button("创建").clicked() {
+                    match script_gen::create_script(
+                        &self.script_dir,
+                        &self.script_new_name,
+                        &self.script_new_author,
+                        &self.script_new_time,
+                    ) {
+                        Ok(_) => {
+                            self.set_status("已在Script目录下保存了脚本！");
+                            self.refresh_script_files();
+                            close = true;
+                        }
+                        Err(e) => self.set_error(e),
                     }
                 }
-            }
-        });
+            });
+        self.show_new_script = open && !close;
+    }
 
-        ui.add_space(8.0);
-        ui.label(RichText::new("觸控模擬（input tap / swipe）").strong());
-        ui.horizontal(|ui| {
-            ui.label("X");
-            ui.add(egui::DragValue::new(&mut self.tap_x).range(0..=4000));
-            ui.label("Y");
-            ui.add(egui::DragValue::new(&mut self.tap_y).range(0..=4000));
-            if ui.add_enabled(!self.input_busy, egui::Button::new("點擊")).clicked() {
-                if let (Some(adb), Some(s)) = (adb_opt.clone(), serial_opt.clone()) {
-                    quick_job = Some(Job::Shell {
-                        adb,
-                        serial: s,
-                        cmd: format!("input tap {} {}", self.tap_x, self.tap_y),
-                        kind: ActionKind::Other,
-                        label: "觸控點擊".to_string(),
+    fn window_key_sim(&mut self, ctx: &egui::Context) {
+        if !self.show_key_sim {
+            return;
+        }
+        let mut open = self.show_key_sim;
+        let mut close = false;
+        let can_insert = self.script_selected.is_some();
+        let serial = self.script_serial();
+        let auto_delay = self.script_auto_delay;
+        egui::Window::new("按键模拟")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .default_width(360.0)
+            .show(ctx, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    for (label, key) in [
+                        ("主页", KeySim::Home),
+                        ("返回", KeySim::Back),
+                        ("多任务", KeySim::Recent),
+                        ("锁屏", KeySim::Lock),
+                        ("截屏", KeySim::Screenshot),
+                        ("静音", KeySim::Mute),
+                    ] {
+                        if ui
+                            .add_enabled(can_insert, egui::Button::new(label))
+                            .clicked()
+                        {
+                            let fragment = key_fragment(&serial, key, auto_delay);
+                            if self.insert_script_fragment(ctx, &fragment) {
+                                close = true;
+                            }
+                        }
+                    }
+                });
+            });
+        self.show_key_sim = open && !close;
+    }
+
+    fn window_run_control(&mut self, ctx: &egui::Context) {
+        if !self.show_run_ctl {
+            return;
+        }
+        let mut open = self.show_run_ctl;
+        let mut close = false;
+        let can_insert = self.script_selected.is_some();
+        let auto_delay = self.script_auto_delay;
+        egui::Window::new("运行控制")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .default_width(390.0)
+            .show(ctx, |ui| {
+                ui.label("延时");
+                ui.horizontal(|ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.run_ctl_delay)
+                            .hint_text("延时")
+                            .desired_width(120.0),
+                    );
+                    if ui
+                        .add_enabled(can_insert, egui::Button::new("确定"))
+                        .clicked()
+                    {
+                        let fragment = delay_fragment(&self.run_ctl_delay);
+                        if self.insert_script_fragment(ctx, &fragment) {
+                            close = true;
+                        }
+                    }
+                });
+                ui.add_space(10.0);
+                ui.separator();
+                ui.label("循环");
+                ui.horizontal(|ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.run_ctl_var)
+                            .hint_text("变量名")
+                            .desired_width(110.0),
+                    );
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.run_ctl_count)
+                            .hint_text("循环次数")
+                            .desired_width(110.0),
+                    );
+                    if ui
+                        .add_enabled(can_insert, egui::Button::new("确定"))
+                        .clicked()
+                    {
+                        let parsed = if self.run_ctl_count.trim().is_empty() {
+                            Ok(0i64)
+                        } else {
+                            self.run_ctl_count.trim().parse::<i64>()
+                        };
+                        match parsed {
+                            Ok(count) => match loop_fragment(&self.run_ctl_var, count, auto_delay) {
+                                Ok(fragment) => {
+                                    if self.insert_script_fragment(ctx, &fragment) {
+                                        close = true;
+                                    }
+                                }
+                                Err(e) => self.set_error(e),
+                            },
+                            Err(_) => self.set_error("循环次数必须是整数"),
+                        }
+                    }
+                });
+            });
+        self.show_run_ctl = open && !close;
+    }
+
+    fn window_software_control(&mut self, ctx: &egui::Context) {
+        if !self.show_soft_sim {
+            return;
+        }
+        let mut open = self.show_soft_sim;
+        let mut close = false;
+        let can_insert = self.script_selected.is_some();
+        let serial = self.script_serial();
+        let auto_delay = self.script_auto_delay;
+        const ACTIONS: [SoftwareAction; 4] = [
+            SoftwareAction::Launch,
+            SoftwareAction::StartActivity,
+            SoftwareAction::ForceStop,
+            SoftwareAction::Uninstall,
+        ];
+        egui::Window::new("软件控制")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .default_width(390.0)
+            .show(ctx, |ui| {
+                egui::ComboBox::from_id_salt("script_soft_action")
+                    .selected_text(ACTIONS[self.soft_action].label())
+                    .width(200.0)
+                    .show_ui(ui, |ui| {
+                        for (idx, action) in ACTIONS.iter().enumerate() {
+                            ui.selectable_value(&mut self.soft_action, idx, action.label());
+                        }
                     });
+                ui.add_space(6.0);
+                let hint = if self.soft_action == 1 { "包名/活动" } else { "包名" };
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.soft_pkg)
+                        .hint_text(hint)
+                        .desired_width(320.0),
+                );
+                ui.add_space(8.0);
+                if ui
+                    .add_enabled(can_insert, egui::Button::new("确定"))
+                    .clicked()
+                {
+                    let fragment = software_fragment(
+                        &serial,
+                        ACTIONS[self.soft_action.min(ACTIONS.len() - 1)],
+                        &self.soft_pkg,
+                        auto_delay,
+                    );
+                    if self.insert_script_fragment(ctx, &fragment) {
+                        close = true;
+                    }
                 }
-            }
-        });
-        ui.horizontal(|ui| {
-            ui.label("X1");
-            ui.add(egui::DragValue::new(&mut self.swipe_x1).range(0..=4000));
-            ui.label("Y1");
-            ui.add(egui::DragValue::new(&mut self.swipe_y1).range(0..=4000));
-            ui.label("X2");
-            ui.add(egui::DragValue::new(&mut self.swipe_x2).range(0..=4000));
-            ui.label("Y2");
-            ui.add(egui::DragValue::new(&mut self.swipe_y2).range(0..=4000));
-            ui.label("時間(ms)");
-            ui.add(egui::DragValue::new(&mut self.swipe_ms).range(50..=3000));
-            if ui.add_enabled(!self.input_busy, egui::Button::new("滑動")).clicked() {
-                if let (Some(adb), Some(s)) = (adb_opt.clone(), serial_opt.clone()) {
-                    quick_job = Some(Job::Shell {
-                        adb,
-                        serial: s,
-                        cmd: format!(
-                            "input swipe {} {} {} {} {}",
-                            self.swipe_x1, self.swipe_y1, self.swipe_x2, self.swipe_y2, self.swipe_ms
-                        ),
-                        kind: ActionKind::Other,
-                        label: "觸控滑動".to_string(),
-                    });
+            });
+        self.show_soft_sim = open && !close;
+    }
+
+    fn window_system_control(&mut self, ctx: &egui::Context) {
+        if !self.show_sys_ctl {
+            return;
+        }
+        let mut open = self.show_sys_ctl;
+        let mut close = false;
+        let can_insert = self.script_selected.is_some();
+        let serial = self.script_serial();
+        let clock_seconds = self.sysui_clock_seconds;
+        egui::Window::new("系统控制")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .default_width(480.0)
+            .show(ctx, |ui| {
+                ui.label("重启");
+                ui.horizontal_wrapped(|ui| {
+                    for action in [
+                        SystemAction::Poweroff,
+                        SystemAction::Reboot,
+                        SystemAction::Recovery,
+                        SystemAction::Fastboot,
+                    ] {
+                        if ui
+                            .add_enabled(can_insert, egui::Button::new(action.label()))
+                            .clicked()
+                        {
+                            let fragment = system_fragment(&serial, action);
+                            if self.insert_script_fragment(ctx, &fragment) {
+                                close = true;
+                            }
+                        }
+                    }
+                });
+                ui.add_space(8.0);
+                ui.separator();
+                ui.label("发送字符");
+                ui.add(
+                    egui::TextEdit::multiline(&mut self.sys_text)
+                        .desired_rows(5)
+                        .desired_width(380.0),
+                );
+                ui.label(
+                    RichText::new(
+                        "因安卓与简体中文Windows采用编码不同，导致不支持发送中文字符。仅支持英文、数字和符号",
+                    )
+                    .small()
+                    .color(Color32::from_rgb(225, 80, 70)),
+                );
+                if ui
+                    .add_enabled(can_insert, egui::Button::new("确定"))
+                    .clicked()
+                {
+                    let fragment = input_text_fragment(&serial, &self.sys_text, clock_seconds);
+                    if self.insert_script_fragment(ctx, &fragment) {
+                        close = true;
+                    }
                 }
-            }
-        });
-        if let Some(job) = quick_job {
-            self.submit(job);
+            });
+        self.show_sys_ctl = open && !close;
+    }
+
+    fn window_touch_control(&mut self, ctx: &egui::Context) {
+        if !self.show_touch_sim {
+            return;
+        }
+        let mut open = self.show_touch_sim;
+        let mut close = false;
+        let mut pointer_command: Option<bool> = None;
+        let can_insert = self.script_selected.is_some();
+        let can_device = self.can_operate();
+        let serial = self.script_serial();
+        let auto_delay = self.script_auto_delay;
+        let clock_seconds = self.sysui_clock_seconds;
+        egui::Window::new("触摸模拟")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .default_width(560.0)
+            .show(ctx, |ui| {
+                ui.label("单击");
+                ui.horizontal(|ui| {
+                    egui::ComboBox::from_id_salt("script_touch_mode")
+                        .selected_text(if self.touch_mode == 0 { "点击" } else { "长按" })
+                        .width(76.0)
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(&mut self.touch_mode, 0, "点击");
+                            ui.selectable_value(&mut self.touch_mode, 1, "长按");
+                        });
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.touch_x)
+                            .hint_text("横坐标")
+                            .desired_width(86.0),
+                    );
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.touch_y)
+                            .hint_text("纵坐标")
+                            .desired_width(86.0),
+                    );
+                    if self.touch_mode == 1 {
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.touch_ms)
+                                .hint_text("延时")
+                                .desired_width(86.0),
+                        );
+                    }
+                    if ui
+                        .add_enabled(can_insert, egui::Button::new("确定"))
+                        .clicked()
+                    {
+                        let mode = if self.touch_mode == 0 {
+                            TouchMode::Tap
+                        } else {
+                            TouchMode::LongPress
+                        };
+                        let fragment = touch_fragment(
+                            &serial,
+                            mode,
+                            &self.touch_x,
+                            &self.touch_y,
+                            &self.touch_ms,
+                            auto_delay,
+                        );
+                        if self.insert_script_fragment(ctx, &fragment) {
+                            close = true;
+                        }
+                    }
+                });
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    if ui
+                        .add_enabled(can_device, egui::Button::new("显示指针位置"))
+                        .clicked()
+                    {
+                        pointer_command = Some(true);
+                    }
+                    if ui
+                        .add_enabled(can_device, egui::Button::new("关闭指针位置"))
+                        .clicked()
+                    {
+                        pointer_command = Some(false);
+                    }
+                });
+                ui.add_space(10.0);
+                ui.separator();
+                ui.label("滑动");
+                ui.horizontal(|ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.touch_x1)
+                            .hint_text("横坐标1")
+                            .desired_width(86.0),
+                    );
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.touch_y1)
+                            .hint_text("纵坐标1")
+                            .desired_width(86.0),
+                    );
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.touch_x2)
+                            .hint_text("横坐标2")
+                            .desired_width(86.0),
+                    );
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.touch_y2)
+                            .hint_text("纵坐标2")
+                            .desired_width(86.0),
+                    );
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.touch_swipe_ms)
+                            .hint_text("延时")
+                            .desired_width(86.0),
+                    );
+                });
+                if ui
+                    .add_enabled(can_insert, egui::Button::new("确定"))
+                    .clicked()
+                {
+                    let fragment = swipe_fragment(
+                        &serial,
+                        &self.touch_x1,
+                        &self.touch_y1,
+                        &self.touch_x2,
+                        &self.touch_y2,
+                        &self.touch_swipe_ms,
+                        clock_seconds,
+                    );
+                    if self.insert_script_fragment(ctx, &fragment) {
+                        close = true;
+                    }
+                }
+            });
+        self.show_touch_sim = open && !close;
+        if let Some(enable) = pointer_command {
+            self.submit_pointer_location(enable);
         }
     }
 
@@ -2408,6 +2994,10 @@ fn selected_is_online(devices: &[Device], selected: Option<&str>) -> bool {
         .unwrap_or(false)
 }
 
+fn script_editor_id() -> egui::Id {
+    egui::Id::new("gaoji_script_editor")
+}
+
 fn valid_size(s: &str) -> bool {
     let Some((w, h)) = s.split_once('x').or_else(|| s.split_once('X')) else {
         return false;
@@ -2438,6 +3028,7 @@ impl eframe::App for GaojiApp {
         self.top_panel(ctx);
         self.nav_panel(ctx);
         self.central_panel(ctx);
+        self.script_helper_windows(ctx);
         self.status_panel(ctx);
         self.confirm_dialog(ctx);
         if self.pending > 0 {
