@@ -13,6 +13,7 @@ use crate::script_gen::{
 };
 use eframe::egui::{self, Color32, RichText};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant};
@@ -144,6 +145,12 @@ struct SystemUninstallFlow {
     stage: u8,
 }
 
+#[derive(Clone)]
+struct AppMetadataUi {
+    label: String,
+    icon: Option<egui::TextureHandle>,
+}
+
 /// Prevents an automatic tab load from retrying forever after a failure.
 /// A failed auto-load stays latched until the user presses a manual retry
 /// button or leaves and re-enters the tab.
@@ -271,8 +278,11 @@ pub struct GaojiApp {
     packages_loading: bool,
     packages_loaded: bool,
     selected_pkg: Option<String>,
+    app_metadata: HashMap<String, AppMetadataUi>,
+    app_metadata_loading: Option<String>,
     apk_dest_dir: String,
     screenshots_dir: PathBuf,
+    metadata_cache_dir: PathBuf,
     log_dir: PathBuf,
     google_checks: [bool; 18],
     foreground_pkg: String,
@@ -524,8 +534,11 @@ impl GaojiApp {
             packages_loading: false,
             packages_loaded: false,
             selected_pkg: None,
+            app_metadata: HashMap::new(),
+            app_metadata_loading: None,
             apk_dest_dir,
             screenshots_dir: exe_dir.join("Screenshots"),
+            metadata_cache_dir: exe_dir.join("Cache"),
             log_dir,
             google_checks: [false; 18],
             foreground_pkg: "获取中...".to_string(),
@@ -762,6 +775,8 @@ impl GaojiApp {
         self.packages_loading = false;
         self.packages_loaded = false;
         self.selected_pkg = None;
+        self.app_metadata.clear();
+        self.app_metadata_loading = None;
         self.screenshot_texture = None;
         self.screenshot_dims = None;
         self.screenshot_loading = false;
@@ -1383,6 +1398,57 @@ impl GaojiApp {
                     Err(e) => {
                         self.battery_stats_record_power = false;
                         self.set_error(format!("启动《功率计》App失败：{e}"));
+                    }
+                }
+            }
+            Event::AppMetadata {
+                serial,
+                pkg,
+                result,
+            } => {
+                if self.selected_serial.as_deref() != Some(serial.as_str()) {
+                    if self.app_metadata_loading.as_deref() == Some(pkg.as_str()) {
+                        self.app_metadata_loading = None;
+                    }
+                    return;
+                }
+                if self.app_metadata_loading.as_deref() == Some(pkg.as_str()) {
+                    self.app_metadata_loading = None;
+                }
+                match result {
+                    Ok(meta) => {
+                        let icon = meta.icon_png.and_then(|bytes| {
+                            let img = image::load_from_memory(&bytes).ok()?;
+                            let rgba = img.to_rgba8();
+                            let (w, h) = rgba.dimensions();
+                            let color = egui::ColorImage::from_rgba_unmultiplied(
+                                [w as usize, h as usize],
+                                rgba.as_raw(),
+                            );
+                            Some(ctx.load_texture(
+                                format!("app-icon-{pkg}"),
+                                color,
+                                egui::TextureOptions::LINEAR,
+                            ))
+                        });
+                        self.app_metadata.insert(
+                            pkg,
+                            AppMetadataUi {
+                                label: meta.label,
+                                icon,
+                            },
+                        );
+                    }
+                    Err(_) => {
+                        // Cache the fallback so a broken APK does not retrigger
+                        // a pull on every frame.
+                        self.app_metadata.insert(
+                            pkg.clone(),
+                            AppMetadataUi {
+                                label: pkg,
+                                icon: None,
+                            },
+                        );
                     }
                 }
             }
@@ -2086,6 +2152,22 @@ impl GaojiApp {
             .cloned()
             .collect();
         let mut chosen = self.selected_pkg.clone();
+        let mut metadata_request: Option<Job> = None;
+        if let Some(pkg) = &chosen {
+            if !self.app_metadata.contains_key(pkg)
+                && self.app_metadata_loading.as_deref() != Some(pkg.as_str())
+            {
+                if let (Some(adb), Some(s)) = (adb_opt.clone(), serial_opt.clone()) {
+                    self.app_metadata_loading = Some(pkg.clone());
+                    metadata_request = Some(Job::AppMetadata {
+                        adb,
+                        serial: s,
+                        pkg: pkg.clone(),
+                        cache_dir: self.metadata_cache_dir.display().to_string(),
+                    });
+                }
+            }
+        }
 
         ui.add_space(6.0);
         ui.horizontal(|ui| {
@@ -2099,7 +2181,13 @@ impl GaojiApp {
                         .auto_shrink([false, false])
                         .show(ui, |ui| {
                             for p in &filtered {
-                                if ui.selectable_label(chosen.as_deref() == Some(p.as_str()), p).clicked() {
+                                let display = self
+                                    .app_metadata
+                                    .get(p)
+                                    .filter(|meta| meta.label != *p)
+                                    .map(|meta| format!("{}  ·  {}", meta.label, p))
+                                    .unwrap_or_else(|| p.clone());
+                                if ui.selectable_label(chosen.as_deref() == Some(p.as_str()), &display).clicked() {
                                     chosen = Some(p.clone());
                                 }
                             }
@@ -2114,7 +2202,31 @@ impl GaojiApp {
                 ui.set_min_width(360.0);
                 if let Some(pkg) = &chosen {
                     ui.label(RichText::new("已選取套件").weak());
-                    ui.label(RichText::new(pkg).size(16.0).strong());
+                    let metadata = self.app_metadata.get(pkg).cloned();
+                    if let Some(meta) = metadata {
+                        ui.horizontal(|ui| {
+                            if let Some(icon) = &meta.icon {
+                                ui.add(egui::Image::new(egui::load::SizedTexture::new(
+                                    icon.id(),
+                                    egui::vec2(44.0, 44.0),
+                                )));
+                            }
+                            ui.vertical(|ui| {
+                                ui.label(RichText::new(&meta.label).size(16.0).strong());
+                                if meta.label != *pkg {
+                                    ui.label(RichText::new(pkg).weak());
+                                }
+                            });
+                        });
+                    } else {
+                        ui.label(RichText::new(pkg).size(16.0).strong());
+                        if self.app_metadata_loading.as_deref() == Some(pkg.as_str()) {
+                            ui.horizontal(|ui| {
+                                ui.spinner();
+                                ui.label(RichText::new("正在讀取應用名稱與圖示…").weak());
+                            });
+                        }
+                    }
                     ui.add_space(6.0);
                     if ui.add_enabled(!locked, egui::Button::new("啟動（開啟主畫面）")).clicked() {
                         if let (Some(adb), Some(s)) = (adb_opt.clone(), serial_opt.clone()) {
@@ -2262,6 +2374,9 @@ impl GaojiApp {
         });
         if chosen != self.selected_pkg {
             self.selected_pkg = chosen;
+        }
+        if let Some(job) = metadata_request {
+            self.submit(job);
         }
 
         ui.add_space(10.0);

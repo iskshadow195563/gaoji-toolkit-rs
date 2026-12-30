@@ -1005,3 +1005,39 @@ async fn powerdumper_enable_checks_app_and_uses_original_start_command() {
         other => panic!("unexpected powerdumper event: {other:?}"),
     }
 }
+
+
+#[tokio::test]
+async fn app_metadata_job_pulls_apk_and_parses_application_label() {
+    let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests")
+        .join("fixtures")
+        .join("apk-info-clean.apk");
+    let h = Harness::new(
+        vec![rule(
+            "shell pm path com.example.app",
+            "package:/data/app/com.example/base.apk\r\n",
+        )],
+        json!({
+            "copy_to_last_from": fixture.display().to_string(),
+            "stdout": "1 file pulled, 0 skipped.\r\n"
+        }),
+    );
+    let ev = run_job(Job::AppMetadata {
+        adb: h.exe.display().to_string(),
+        serial: "FAKE123".to_string(),
+        pkg: "com.example.app".to_string(),
+        cache_dir: h.path().join("Cache").display().to_string(),
+    })
+    .await;
+    match ev {
+        Event::AppMetadata { result: Ok(meta), .. } => {
+            assert_eq!(meta.label, "Tiny App for CTS");
+        }
+        other => panic!("unexpected app metadata event: {other:?}"),
+    }
+    let log = h.log_text();
+    assert!(log.contains("-s FAKE123 pull /data/app/com.example/base.apk"), "{log}");
+    let meta_dir = h.path().join("Cache").join("appmeta");
+    assert!(!meta_dir.join("com.example.app.apk").exists(), "temporary APK should be removed");
+}

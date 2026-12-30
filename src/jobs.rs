@@ -25,6 +25,12 @@ pub enum UninstallKind {
     Missing,
 }
 
+#[derive(Clone, Debug)]
+pub struct AppMeta {
+    pub label: String,
+    pub icon_png: Option<Vec<u8>>,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ActionKind {
     Package,
@@ -142,6 +148,12 @@ pub enum Job {
     PowerdumperEnable {
         adb: String,
         serial: String,
+    },
+    AppMetadata {
+        adb: String,
+        serial: String,
+        pkg: String,
+        cache_dir: String,
     },
     Wireless {
         adb: String,
@@ -275,6 +287,11 @@ pub enum Event {
         serial: String,
         result: Result<(), String>,
     },
+    AppMetadata {
+        serial: String,
+        pkg: String,
+        result: Result<AppMeta, String>,
+    },
     Wireless {
         serial: String,
         connect: bool,
@@ -353,6 +370,7 @@ pub fn job_topic(job: &Job) -> &'static str {
         Job::SmartUninstall { .. } => "smart_uninstall",
         Job::Foreground { .. } => "foreground",
         Job::PowerdumperEnable { .. } => "powerdumper_enable",
+        Job::AppMetadata { .. } => "app_metadata",
         Job::Wireless { .. } => "wireless",
         Job::AdbCommand { .. } => "terminal",
         Job::ExtractApk { .. } => "extract",
@@ -751,6 +769,74 @@ pub async fn run_job(job: Job) -> Event {
             }
             .await;
             Event::PowerdumperEnable { serial, result }
+        }
+        Job::AppMetadata {
+            adb,
+            serial,
+            pkg,
+            cache_dir,
+        } => {
+            let result = async {
+                if pkg.is_empty()
+                    || pkg.len() > 200
+                    || !pkg
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '_')
+                {
+                    return Err("套件名稱不合法".to_string());
+                }
+                let client = AdbClient::new(adb);
+                let pm = client
+                    .shell(&serial, &format!("pm path {pkg}"), 20)
+                    .await?;
+                let remote = pm
+                    .lines()
+                    .find_map(|l| l.trim().strip_prefix("package:"))
+                    .map(|s| s.trim().to_string())
+                    .ok_or_else(|| format!("找不到 {pkg} 的 APK 路徑"))?;
+                if !remote.starts_with('/') || remote.contains('\n') {
+                    return Err(format!("裝置回傳的 APK 路徑不合法：{remote}"));
+                }
+                let dir = Path::new(&cache_dir).join("appmeta");
+                std::fs::create_dir_all(&dir)
+                    .map_err(|e| format!("無法建立暫存目錄：{e}"))?;
+                let path = dir.join(format!("{pkg}.apk"));
+                let path_text = path.display().to_string();
+                let out = client
+                    .run(
+                        &["-s", &serial, "pull", remote.as_str(), path_text.as_str()],
+                        240,
+                    )
+                    .await?;
+                if !out.ok {
+                    let _ = std::fs::remove_file(&path);
+                    return Err(format!("{}{}", out.stdout, out.stderr).trim().to_string());
+                }
+                let parsed = (|| -> Result<AppMeta, String> {
+                    let apk = apk_info::Apk::new(&path).map_err(|e| e.to_string())?;
+                    let label = apk
+                        .get_application_label()
+                        .filter(|v| !v.trim().is_empty())
+                        .unwrap_or_else(|| pkg.clone());
+                    let icon_png = apk.get_application_icon().and_then(|icon| {
+                        let lower = icon.to_lowercase();
+                        if lower.ends_with(".png") || lower.ends_with(".webp") {
+                            apk.read(&icon).ok().map(|(bytes, _)| bytes)
+                        } else {
+                            None
+                        }
+                    });
+                    Ok(AppMeta { label, icon_png })
+                })();
+                let _ = std::fs::remove_file(&path);
+                parsed
+            }
+            .await;
+            Event::AppMetadata {
+                serial,
+                pkg,
+                result,
+            }
         }
         Job::Wireless {
             adb,

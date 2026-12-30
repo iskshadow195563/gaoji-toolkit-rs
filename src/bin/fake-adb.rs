@@ -20,6 +20,8 @@ struct Rule {
     exit: Option<i32>,
     delay_ms: Option<u64>,
     marker_after_delay: Option<String>,
+    /// Test helper for `adb pull`: copy this host file to the last argv path.
+    copy_to_last_from: Option<String>,
 }
 
 #[derive(Deserialize, Default)]
@@ -67,6 +69,14 @@ fn main() {
         }
         if let Some(marker) = &r.marker_after_delay {
             let _ = fs::write(marker, b"done");
+        }
+        if let Some(src) = &r.copy_to_last_from {
+            if let Some(dest) = args.last() {
+                if let Some(parent) = Path::new(dest).parent() {
+                    let _ = fs::create_dir_all(parent);
+                }
+                let _ = fs::copy(src, dest);
+            }
         }
         if let Some(out) = &r.stdout {
             let _ = io::stdout().write_all(out.as_bytes());

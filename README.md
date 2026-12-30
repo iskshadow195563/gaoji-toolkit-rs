@@ -29,6 +29,7 @@ Rust 版的對應設計：
 - **設備概覽**：品牌、型號、ODM 代號、Android 版本、API、ABI、SoC、主板 ID、內核版本、閃存 UFS/eMMC、開機天數時分、解析度、密度、序列號、建置編號、Fingerprint、電池摘要；多裝置下拉切換；快速重啟（系統／Bootloader／Fastbootd／Recovery／EDL（9008）／關機，皆有確認對話框）；原版「网络调试」無線 ADB（手機 IP → `adb tcpip 5555` → `adb connect`／`disconnect`）。
 - **CPU 頻率**：按需讀取各核心目前頻率（`scaling_cur_freq`，MHz）；點擊某個核心顯示該核心的可用頻率表（`scaling_available_frequencies`）。沒有常駐輪詢執行緒。
 - **應用管理**：全部／第三方／系統／已停用套件清單、搜尋、啟動、強制停止、啟用、停用、清除資料、保留資料卸載、解除安裝（目前使用者）、完全解除安裝、原版「卸载」分流（第三方 `adb uninstall`；系統套件依序通過三個原版警告後 `pm uninstall -k --user 0`）、軟體資訊、卸載鎖設定（API 25–35 的 `service call`）、版本命名的 APK 提取。破壞性動作需二次確認；成功操作寫入 `Log\history.txt`。
+- **應用名稱與圖示**：選取套件後以背景 Job `pm path` → `adb pull` 到 `Cache\appmeta` → `apk-info` 解析 binary AndroidManifest／resources.arsc，取得 `application label`（中文名稱）與 PNG/WebP 圖示；完成後刪除暫存 APK，結果在詳情與清單快取顯示。
 - **原版批次與檔案流程**：Google 18 套件全選／批次啟用／禁用；前景套件／Activity 每秒輪詢與「自动填充」；原生多選 APK 安裝（關閉降級時不加 `-r`，開啟時 `-r -d`，SDK>33 加 `--bypass-low-target-sdk-block`）；多檔推送（`push`）、逐檔結果摘要與 `Log\file.txt`。
 - **顯示與系統**：讀取與套用解析度（`wm size`）、密度 DPI／dp 換算（`round(width*160/dp)`，顯示最小寬度 dp）、字體縮放、三種動畫縮放、螢幕逾時；解析度／密度有確認與重置。原版按鍵模擬（主頁／返回／多任務／鎖屏左鍵電源右鍵關機選單／靜音 164／音量）與手機端 `screencap -p /sdcard/<time>.png` 截屏，可設定推送到 `Screenshots`、推送後刪除，右鍵開資料夾。
 - **電池**：電量、狀態、電源、溫度、電壓；可模擬電量、溫度、AC／USB／無線充電、非充電（`dumpsys battery set ...`），可一鍵重置。
@@ -59,6 +60,7 @@ Rust 版的對應設計：
 - 首頁硬體資訊補齊：`ro.product.odm.name`、`/sys/devices/soc0/serial_number`、`uname -r`、`/proc/uptime`、`ls /dev/block` 的 UFS/eMMC 判斷，皆以並行 adb 查詢取得，失敗不影響其他概覽欄位。
 - 電池自動統計的充電功率開關改為原版流程：必須使用無線 ADB、檢查 powerdumper App 是否安裝、啟動 App、失敗顯示「App未安装／请先安装《功率计》App」並恢復未勾選。
 - 首次一次性提示：小米／Redmi／黑鯊裝置顯示原版 MIUI/HyperOS USB 安全設定提醒（`miSafeDebug`）；啟動滿約 10 秒顯示「本工具永久免费，谨防倒卖！」（`showAlwaysFreeDiag`），按「我了解这是免费软件」開啟官網與作者 B 站並永久關閉提示。
+- 應用管理新增選取套件的名稱／圖示解析（`apk-info` 1.1.1，Apache-2.0）；以單一 APK 暫存解析避免整批拉取，PNG/WebP 圖示以 egui texture 顯示，失敗時快取 fallback 避免重試迴圈。
 - 本版仍在補齊原版 1:1 功能中；完整設定項（主題循環、CPU 間隔）、顯示控制 dp 換算／手機端截屏、應用圖示／中文名稱等尚在進行。
 
 ## v0.3.1 修正
@@ -98,7 +100,7 @@ cargo run -- --diagnose
 cargo run -- --selftest-device
 ```
 
-`cargo test` 包含 37 個單元測試與 24 個假 adb 整合測試（原版模板／片段精確字串、選區取代、ScriptStore、操作歷史、Google 18 項、前景解析、無線 ADB、安裝／推送批次、降級與 bypass 旗標、版本提取、軟體資訊、卸載鎖 service call、智能卸載分流、powerdumper 啟動檢查、小米品牌判斷、無級調節換算、DPI／dp 換算、五組主題色表、原版 10 分頁順序、硬體資訊解析（開機時間／UFS）、手機截屏 pull/rm、命令建構、逾時、UTF-8 截尾、在線裝置判斷等）。假 adb 由 `src/bin/fake-adb.rs` 編譯，只作為測試替身，不會進入 Release 的 `gaoji-toolkit.exe`。
+`cargo test` 包含 37 個單元測試、25 個假 adb 整合測試與 1 個 APK metadata fixture 整合測試（共 63 passed；原版模板／片段精確字串、選區取代、ScriptStore、操作歷史、Google 18 項、前景解析、無線 ADB、安裝／推送批次、降級與 bypass 旗標、版本提取、軟體資訊、卸載鎖 service call、智能卸載分流、powerdumper 啟動檢查、小米品牌判斷、無級調節換算、DPI／dp 換算、五組主題色表、原版 10 分頁順序、硬體資訊解析（開機時間／UFS）、APK label 解析、手機截屏 pull/rm、命令建構、逾時、UTF-8 截尾、在線裝置判斷等）。假 adb 由 `src/bin/fake-adb.rs` 編譯，只作為測試替身，不會進入 Release 的 `gaoji-toolkit.exe`。
 
 需求：Rust 1.80+（本專案以 1.98 編譯）。Windows 上用 MSVC 或 GNU 工具鏈皆可；GitHub Actions 使用 `windows-latest` 預設 MSVC。
 

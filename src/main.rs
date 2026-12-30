@@ -283,6 +283,36 @@ async fn selftest_device_impl() -> bool {
     }
     let _ = std::fs::remove_dir_all(&extract_root);
 
+    let metadata_cache = scratch.join("metadata-cache");
+    let ev = run_job(Job::AppMetadata {
+        adb: adb.clone(),
+        serial: serial.clone(),
+        pkg: pkg.to_string(),
+        cache_dir: metadata_cache.display().to_string(),
+    })
+    .await;
+    match ev {
+        Event::AppMetadata { result, .. } => match result {
+            Ok(meta) => {
+                check!(!meta.label.trim().is_empty(), "app metadata resolves application label");
+                println!(
+                    "app metadata: label={} icon_bytes={}",
+                    meta.label,
+                    meta.icon_png.as_ref().map(|b| b.len()).unwrap_or(0)
+                );
+            }
+            Err(e) => {
+                println!("FAIL app metadata: {e}");
+                ok = false;
+            }
+        },
+        other => {
+            println!("FAIL app metadata unexpected event: {other:?}");
+            ok = false;
+        }
+    }
+    let _ = std::fs::remove_dir_all(&metadata_cache);
+
     // Reversible battery write: set a fake level, read it back, then ALWAYS reset.
     let original_level = client
         .shell(&serial, "dumpsys battery", 20)
