@@ -1,5 +1,5 @@
 use crate::adb::{AdbClient, PackageFilter};
-use crate::model::{Device, DeviceOverview, DisplayState};
+use crate::model::{BatterySample, Device, DeviceOverview, DisplayState, SystemUiState};
 use std::collections::HashMap;
 use std::path::Path;
 use std::time::Duration;
@@ -11,6 +11,7 @@ pub enum ActionKind {
     Battery,
     Terminal,
     Other,
+    SystemUi,
 }
 
 #[derive(Clone, Debug)]
@@ -35,6 +36,15 @@ pub enum Job {
         adb: String,
         serial: String,
     },
+    SystemUi {
+        adb: String,
+        serial: String,
+    },
+    BatterySample {
+        adb: String,
+        serial: String,
+        record_power: bool,
+    },
     Packages {
         adb: String,
         serial: String,
@@ -51,6 +61,13 @@ pub enum Job {
         adb: String,
         serial: String,
         path: String,
+        downgrade: bool,
+    },
+    AdbCommand {
+        adb: String,
+        serial: String,
+        args: Vec<String>,
+        label: String,
     },
     ExtractApk {
         adb: String,
@@ -95,6 +112,14 @@ pub enum Event {
     Display {
         serial: String,
         result: Result<DisplayState, String>,
+    },
+    SystemUi {
+        serial: String,
+        result: Result<SystemUiState, String>,
+    },
+    BatterySample {
+        serial: String,
+        result: Result<BatterySample, String>,
     },
     Packages {
         serial: String,
@@ -157,6 +182,8 @@ pub fn job_topic(job: &Job) -> &'static str {
         Job::Cpu { .. } => "cpu",
         Job::CpuTable { .. } => "cpu_table",
         Job::Display { .. } => "display",
+        Job::SystemUi { .. } => "sysui",
+        Job::BatterySample { .. } => "battery_sample",
         Job::Packages { .. } => "packages",
         Job::Shell { kind, .. } => match kind {
             ActionKind::Package => "action_package",
@@ -164,8 +191,10 @@ pub fn job_topic(job: &Job) -> &'static str {
             ActionKind::Battery => "action_battery",
             ActionKind::Terminal => "terminal",
             ActionKind::Other => "action_other",
+            ActionKind::SystemUi => "action_sysui",
         },
         Job::Install { .. } => "install",
+        Job::AdbCommand { .. } => "terminal",
         Job::ExtractApk { .. } => "extract",
         Job::Screenshot { .. } => "screenshot",
         Job::Reboot { .. } => "reboot",
@@ -235,6 +264,14 @@ pub async fn run_job(job: Job) -> Event {
             let result = AdbClient::new(adb).display_state(&serial).await;
             Event::Display { serial, result }
         }
+        Job::SystemUi { adb, serial } => {
+            let result = AdbClient::new(adb).system_ui(&serial).await;
+            Event::SystemUi { serial, result }
+        }
+        Job::BatterySample { adb, serial, record_power } => {
+            let result = AdbClient::new(adb).battery_sample(&serial, record_power).await;
+            Event::BatterySample { serial, result }
+        }
         Job::Packages { adb, serial, filter } => {
             let result = AdbClient::new(adb).packages(&serial, filter).await;
             Event::Packages {
@@ -258,9 +295,20 @@ pub async fn run_job(job: Job) -> Event {
                 result,
             }
         }
-        Job::Install { adb, serial, path } => {
-            let result = AdbClient::new(adb).install_apk(&serial, &path).await;
+        Job::Install { adb, serial, path, downgrade } => {
+            let result = AdbClient::new(adb).install_apk(&serial, &path, downgrade).await;
             Event::Install { serial, result }
+        }
+        Job::AdbCommand { adb, serial, args, label } => {
+            let refs: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
+            let result = match AdbClient::new(adb).run(&refs, 120).await {
+                Ok(out) => {
+                    let text = format!("{}{}", out.stdout, out.stderr);
+                    if out.ok { Ok(text.trim().to_string()) } else { Err(text.trim().to_string()) }
+                }
+                Err(e) => Err(e),
+            };
+            Event::Action { serial, kind: ActionKind::Terminal, label, result }
         }
         Job::ExtractApk {
             adb,

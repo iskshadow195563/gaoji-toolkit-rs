@@ -1,16 +1,17 @@
 use crate::adb::{detect_adb, resolve_adb_setting, PackageFilter};
 use crate::jobs::{job_topic, run_request, ActionKind, Event, Job, Request, RequestTracker, Response};
-use crate::model::{timeout_label, trim_output_tail, Device, DeviceOverview, DisplayState};
+use crate::model::{timeout_label, trim_output_tail, Device, DeviceOverview, DisplayState, SystemUiState};
 use eframe::egui::{self, Color32, RichText};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::sync::mpsc::Receiver;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-const TABS: [(Tab, &str); 9] = [
+const TABS: [(Tab, &str); 10] = [
     (Tab::Overview, "設備概覽"),
     (Tab::Apps, "應用管理"),
     (Tab::Display, "顯示與系統"),
+    (Tab::SystemUi, "系統介面"),
     (Tab::Battery, "電池"),
     (Tab::Scripts, "腳本與模擬"),
     (Tab::Screenshot, "截圖"),
@@ -24,6 +25,7 @@ enum Tab {
     Overview,
     Apps,
     Display,
+    SystemUi,
     Battery,
     Scripts,
     Screenshot,
@@ -37,6 +39,10 @@ enum Tab {
 struct Settings {
     adb_path: String,
     dark_mode: bool,
+    allow_downgrade: bool,
+    clear_input: bool,
+    clear_output: bool,
+    start_page: usize,
 }
 
 impl Default for Settings {
@@ -44,6 +50,10 @@ impl Default for Settings {
         Self {
             adb_path: String::new(),
             dark_mode: true,
+            allow_downgrade: false,
+            clear_input: false,
+            clear_output: false,
+            start_page: 0,
         }
     }
 }
@@ -83,6 +93,49 @@ struct ConfirmRequest {
 /// Prevents an automatic tab load from retrying forever after a failure.
 /// A failed auto-load stays latched until the user presses a manual retry
 /// button or leaves and re-enters the tab.
+#[derive(Clone, Debug, Default)]
+struct IconHideSelection {
+    volume: bool,
+    battery: bool,
+    nfc: bool,
+    headset: bool,
+    cast: bool,
+    mobile: bool,
+    clock: bool,
+    wifi: bool,
+    alarm_clock: bool,
+    airplane: bool,
+    bluetooth: bool,
+    location: bool,
+}
+
+impl IconHideSelection {
+    fn from_blacklist(s: &str) -> Self {
+        let tokens: Vec<&str> = s.split(',').map(|t| t.trim()).filter(|t| !t.is_empty()).collect();
+        let has = |name: &str| tokens.iter().any(|t| *t == name);
+        Self {
+            volume: has("volume"), battery: has("battery"), nfc: has("nfc"),
+            headset: has("headset"), cast: has("cast"), mobile: has("mobile"),
+            clock: has("clock"), wifi: has("wifi"), alarm_clock: has("alarm_clock"),
+            airplane: has("airplane"), bluetooth: has("bluetooth"), location: has("location"),
+        }
+    }
+
+    fn to_blacklist(&self) -> String {
+        let mut parts: Vec<&str> = vec!["rotate", "ime"];
+        let opts = [
+            ("volume", self.volume), ("battery", self.battery), ("clock", self.clock),
+            ("mobile", self.mobile), ("wifi", self.wifi), ("alarm_clock", self.alarm_clock),
+            ("nfc", self.nfc), ("headset", self.headset), ("airplane", self.airplane),
+            ("bluetooth", self.bluetooth), ("location", self.location), ("cast", self.cast),
+        ];
+        for (name, on) in opts {
+            if on { parts.push(name); }
+        }
+        parts.join(",")
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 struct RetryLatch {
     failed: bool,
@@ -134,6 +187,15 @@ pub struct GaojiApp {
     cpu_table_loading: bool,
     display: Option<DisplayState>,
     display_loading: bool,
+    sysui: Option<SystemUiState>,
+    sysui_loading: bool,
+    sysui_retry: RetryLatch,
+    icon_hide: IconHideSelection,
+    sysui_clock_seconds: bool,
+    sysui_hide_rotation: bool,
+    sysui_pkg_input: String,
+    qs_count_input: u32,
+    rounded_padding_choice: String,
     size_input: String,
     density_input: String,
     font_input: f32,
@@ -153,6 +215,13 @@ pub struct GaojiApp {
     apk_dest_dir: String,
     battery_level_input: u32,
     battery_temp_input: f32,
+    battery_stats_active: bool,
+    battery_stats_loading: bool,
+    battery_stats_interval_s: u32,
+    battery_stats_next_secs: u64,
+    battery_stats_last_tick: Option<Instant>,
+    battery_stats_record_power: bool,
+    battery_stats_output: String,
     script_text: String,
     script_output: String,
     script_busy: bool,
@@ -240,6 +309,10 @@ impl GaojiApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         setup_fonts(&cc.egui_ctx);
         let settings = load_settings();
+        let initial_tab = TABS
+            .get(settings.start_page)
+            .map(|(t, _)| *t)
+            .unwrap_or(Tab::Overview);
         cc.egui_ctx.set_theme(if settings.dark_mode {
             egui::ThemePreference::Dark
         } else {
@@ -270,7 +343,7 @@ impl GaojiApp {
             overview_retry: RetryLatch::default(),
             display_retry: RetryLatch::default(),
             packages_retry: RetryLatch::default(),
-            tab: Tab::Overview,
+            tab: initial_tab,
             overview: None,
             overview_loading: false,
             cpu_freqs: None,
@@ -279,6 +352,15 @@ impl GaojiApp {
             cpu_table_loading: false,
             display: None,
             display_loading: false,
+            sysui: None,
+            sysui_loading: false,
+            sysui_retry: RetryLatch::default(),
+            icon_hide: IconHideSelection::default(),
+            sysui_clock_seconds: false,
+            sysui_hide_rotation: false,
+            sysui_pkg_input: String::new(),
+            qs_count_input: 5,
+            rounded_padding_choice: "默认".to_string(),
             size_input: String::new(),
             density_input: String::new(),
             font_input: 1.0,
@@ -298,6 +380,13 @@ impl GaojiApp {
             apk_dest_dir,
             battery_level_input: 80,
             battery_temp_input: 30.0,
+            battery_stats_active: false,
+            battery_stats_loading: false,
+            battery_stats_interval_s: 3,
+            battery_stats_next_secs: 0,
+            battery_stats_last_tick: None,
+            battery_stats_record_power: false,
+            battery_stats_output: String::new(),
             script_text: "# 每行一條 adb shell 指令；# 開頭為註解。\ngetprop ro.product.model\nwm size\n".to_string(),
             script_output: String::new(),
             script_busy: false,
@@ -404,6 +493,14 @@ impl GaojiApp {
         self.submit(Job::Display { adb, serial });
     }
 
+    fn load_sysui(&mut self) {
+        if !self.can_operate() { return; }
+        let (Some(adb), Some(serial)) = (self.adb_resolved.clone(), self.selected_serial.clone()) else { return; };
+        self.sysui_retry.on_manual_retry();
+        self.sysui_loading = true;
+        self.submit(Job::SystemUi { adb, serial });
+    }
+
     fn load_packages(&mut self) {
         if !self.can_operate() {
             return;
@@ -455,7 +552,10 @@ impl GaojiApp {
         self.cpu_table_loading = false;
         self.display = None;
         self.display_loading = false;
+        self.sysui = None;
+        self.sysui_loading = false;
         self.overview_retry.reset();
+        self.sysui_retry.reset();
         self.display_retry.reset();
         self.packages_retry.reset();
         self.packages.clear();
@@ -465,6 +565,10 @@ impl GaojiApp {
         self.screenshot_texture = None;
         self.screenshot_dims = None;
         self.screenshot_loading = false;
+        self.battery_stats_active = false;
+        self.battery_stats_loading = false;
+        self.battery_stats_last_tick = None;
+        self.battery_stats_output.clear();
         self.package_busy = false;
         self.input_busy = false;
         self.script_busy = false;
@@ -472,6 +576,45 @@ impl GaojiApp {
         self.terminal_busy = false;
         self.terminal_output.clear();
         self.confirm = None;
+    }
+
+    fn tick_battery_stats(&mut self, ctx: &egui::Context) {
+        if !self.battery_stats_active {
+            return;
+        }
+        if !self.can_operate() {
+            self.battery_stats_active = false;
+            self.battery_stats_loading = false;
+            self.battery_stats_last_tick = None;
+            self.battery_stats_output.push_str("裝置已離線，電池統計已停止\n");
+            self.set_error("裝置已離線，電池統計已停止");
+            return;
+        }
+        let now = Instant::now();
+        if self.battery_stats_last_tick.is_none() {
+            self.battery_stats_last_tick = Some(now);
+        }
+        let interval = self.battery_stats_interval_s.max(1) as u64;
+        let due = self
+            .battery_stats_last_tick
+            .map(|t| now.duration_since(t) >= Duration::from_secs(interval))
+            .unwrap_or(false);
+        if due && !self.battery_stats_loading {
+            self.battery_stats_last_tick = Some(now);
+            self.battery_stats_next_secs += interval;
+            self.battery_stats_loading = true;
+            if let (Some(adb), Some(serial)) = (self.adb_resolved.clone(), self.selected_serial.clone()) {
+                self.submit(Job::BatterySample {
+                    adb,
+                    serial,
+                    record_power: self.battery_stats_record_power,
+                });
+            } else {
+                self.battery_stats_loading = false;
+                self.battery_stats_active = false;
+            }
+        }
+        ctx.request_repaint_after(Duration::from_millis(200));
     }
 
     fn maybe_load_tab(&mut self) {
@@ -482,6 +625,11 @@ impl GaojiApp {
             Tab::Display => {
                 if auto_load_needed(self.display.is_some(), self.display_loading, &self.display_retry) {
                     self.load_display();
+                }
+            }
+            Tab::SystemUi => {
+                if auto_load_needed(self.sysui.is_some(), self.sysui_loading, &self.sysui_retry) {
+                    self.load_sysui();
                 }
             }
             Tab::Apps => {
@@ -601,6 +749,24 @@ impl GaojiApp {
                     }
                 }
             }
+            Event::SystemUi { serial, result } => {
+                if self.selected_serial.as_deref() == Some(serial.as_str()) {
+                    self.sysui_loading = false;
+                    match result {
+                        Ok(state) => {
+                            self.sysui_retry.on_success();
+                            self.icon_hide = IconHideSelection::from_blacklist(&state.icon_blacklist);
+                            self.sysui_clock_seconds = state.clock_seconds;
+                            self.sysui_hide_rotation = state.hide_rotation_suggestions;
+                            self.sysui = Some(state);
+                        }
+                        Err(e) => {
+                            self.sysui_retry.on_failure();
+                            self.set_error(format!("讀取系統介面設定失敗：{e}"));
+                        }
+                    }
+                }
+            }
             Event::Packages { serial, filter, result } => {
                 if self.selected_serial.as_deref() == Some(serial.as_str()) && filter == self.package_filter {
                     self.packages_loading = false;
@@ -619,6 +785,35 @@ impl GaojiApp {
                     }
                 }
             }
+            Event::BatterySample { serial, result } => {
+                if self.selected_serial.as_deref() != Some(serial.as_str()) {
+                    return;
+                }
+                self.battery_stats_loading = false;
+                let secs = self.battery_stats_next_secs;
+                let stamp = format!("{:02}:{:02}:{:02}", secs / 3600, (secs % 3600) / 60, secs % 60);
+                match result {
+                    Ok(sample) => {
+                        let mut line = format!(
+                            "{stamp},{},{}",
+                            sample.level.map(|v| v.to_string()).unwrap_or_else(|| "N/A".into()),
+                            sample.temp_c.map(|v| format!("{:.2}", v)).unwrap_or_else(|| "N/A".into())
+                        );
+                        if let Some(power) = &sample.power_w {
+                            line.push(',');
+                            line.push_str(power);
+                        }
+                        line.push('\n');
+                        self.battery_stats_output.push_str(&line);
+                    }
+                    Err(e) => {
+                        self.battery_stats_active = false;
+                        self.battery_stats_last_tick = None;
+                        self.battery_stats_output.push_str(&format!("{stamp}      設備已斷開\n"));
+                        self.set_error(format!("電池統計失敗：{e}（已停止）"));
+                    }
+                }
+            }
             Event::Action { serial, kind, label, result } => {
                 if self.selected_serial.as_deref() != Some(serial.as_str()) {
                     return;
@@ -629,6 +824,9 @@ impl GaojiApp {
                     match kind {
                         ActionKind::Terminal => {
                             self.terminal_busy = false;
+                            if self.settings.clear_input {
+                                self.terminal_input.clear();
+                            }
                             self.terminal_output.push_str(&format!("$ {label}\n{msg}\n\n"));
                             if self.terminal_output.len() > 200_000 {
                                 trim_output_tail(&mut self.terminal_output, 100_000);
@@ -653,11 +851,18 @@ impl GaojiApp {
                             self.input_busy = false;
                             self.set_status(format!("{label}：{msg}"));
                         }
+                        ActionKind::SystemUi => {
+                            self.set_status(format!("{label}：{msg}"));
+                            self.load_sysui();
+                        }
                     }
                 }
                 Err(e) => {
                     if kind == ActionKind::Terminal {
                         self.terminal_busy = false;
+                        if self.settings.clear_input {
+                            self.terminal_input.clear();
+                        }
                         self.terminal_output.push_str(&format!("$ {label}\n[錯誤] {e}\n\n"));
                     }
                     if kind == ActionKind::Package {
@@ -665,6 +870,9 @@ impl GaojiApp {
                     }
                     if kind == ActionKind::Other {
                         self.input_busy = false;
+                    }
+                    if kind == ActionKind::SystemUi {
+                        self.load_sysui();
                     }
                     self.set_error(format!("{label} 失敗：{e}"));
                 }
@@ -823,6 +1031,7 @@ impl GaojiApp {
             self.tab = new_tab;
             match new_tab {
                 Tab::Display => self.display_retry.on_enter_tab(),
+                Tab::SystemUi => self.sysui_retry.on_enter_tab(),
                 Tab::Apps => self.packages_retry.on_enter_tab(),
                 Tab::Battery => self.overview_retry.on_enter_tab(),
                 _ => {}
@@ -836,6 +1045,7 @@ impl GaojiApp {
             Tab::Overview => self.ui_overview(ui),
             Tab::Apps => self.ui_apps(ui),
             Tab::Display => self.ui_display(ui),
+            Tab::SystemUi => self.ui_systemui(ui),
             Tab::Battery => self.ui_battery(ui),
             Tab::Scripts => self.ui_scripts(ui),
             Tab::Screenshot => self.ui_screenshot(ui),
@@ -1282,6 +1492,7 @@ impl GaojiApp {
                     adb,
                     serial: s,
                     path: self.install_path.trim().to_string(),
+                    downgrade: self.settings.allow_downgrade,
                 });
             }
         }
@@ -1444,6 +1655,198 @@ impl GaojiApp {
         }
     }
 
+    fn ui_systemui(&mut self, ui: &mut egui::Ui) {
+        let serial_opt = self.selected_serial.clone();
+        let adb_opt = self.adb_resolved.clone();
+        let can = self.can_operate();
+        let mut reload = false;
+        let mut action: Option<Job> = None;
+
+        ui.horizontal(|ui| {
+            ui.heading("系統介面");
+            if ui.button("重新讀取").clicked() {
+                reload = true;
+            }
+            if self.sysui_loading {
+                ui.spinner();
+            }
+        });
+        if reload {
+            self.load_sysui();
+        }
+        if !can || serial_opt.is_none() || adb_opt.is_none() {
+            ui.label("請先連接在線裝置，或到「設定」確認 adb 路徑有效。");
+            return;
+        }
+        if self.sysui.is_none() {
+            ui.label("尚未成功讀取系統介面設定；為避免誤寫，套用表單已停用。請按「重新讀取」取得目前值。");
+            return;
+        }
+        ui.add_space(4.0);
+        ui.label(RichText::new("隱藏狀態欄圖示（勾選表示隱藏）").strong());
+        let mut sel = self.icon_hide.clone();
+        let mut clock = self.sysui_clock_seconds;
+        let mut hide_rot = self.sysui_hide_rotation;
+        egui::Grid::new("icon_hide_grid")
+            .num_columns(4)
+            .spacing([18.0, 6.0])
+            .show(ui, |ui| {
+                ui.checkbox(&mut sel.volume, "声音");
+                ui.checkbox(&mut sel.battery, "电池");
+                ui.checkbox(&mut sel.clock, "时间");
+                ui.end_row();
+                ui.checkbox(&mut sel.mobile, "信号");
+                ui.checkbox(&mut sel.wifi, "无线");
+                ui.checkbox(&mut sel.alarm_clock, "闹钟");
+                ui.end_row();
+                ui.checkbox(&mut sel.nfc, "NFC");
+                ui.checkbox(&mut sel.headset, "耳机");
+                ui.checkbox(&mut sel.cast, "投射");
+                ui.end_row();
+                ui.checkbox(&mut sel.airplane, "飞行");
+                ui.checkbox(&mut sel.bluetooth, "蓝牙");
+                ui.checkbox(&mut sel.location, "定位");
+                ui.end_row();
+                ui.checkbox(&mut clock, "显秒");
+                ui.checkbox(&mut hide_rot, "隐藏左下角旋转提示");
+                ui.end_row();
+            });
+        self.icon_hide = sel.clone();
+        self.sysui_clock_seconds = clock;
+        self.sysui_hide_rotation = hide_rot;
+        ui.horizontal(|ui| {
+            if ui.button("隐藏").clicked() {
+                let cmd = format!(
+                    "settings put secure clock_seconds {}; settings put secure show_rotation_suggestions {}; settings put secure icon_blacklist {}",
+                    if clock { 1 } else { 0 },
+                    if hide_rot { 0 } else { 1 },
+                    sel.to_blacklist()
+                );
+                if let (Some(adb), Some(s)) = (adb_opt.clone(), serial_opt.clone()) {
+                    action = Some(Job::Shell {
+                        adb,
+                        serial: s,
+                        cmd,
+                        kind: ActionKind::SystemUi,
+                        label: "套用狀態欄圖示設定".to_string(),
+                    });
+                }
+            }
+        });
+
+        ui.add_space(10.0);
+        ui.separator();
+        ui.label(RichText::new("沉浸模式（policy_control）").strong());
+        ui.horizontal(|ui| {
+            ui.label("套用套件（留空＝全部）");
+            ui.add(
+                egui::TextEdit::singleline(&mut self.sysui_pkg_input)
+                    .hint_text("com.android.settings 或留空")
+                    .desired_width(360.0),
+            );
+        });
+        let pkg = self.sysui_pkg_input.trim().to_string();
+        ui.horizontal_wrapped(|ui| {
+            let mut send = |ui: &mut egui::Ui, label: &str, cmd: String| {
+                if ui.button(label).clicked() {
+                    if let (Some(adb), Some(s)) = (adb_opt.clone(), serial_opt.clone()) {
+                        action = Some(Job::Shell {
+                            adb,
+                            serial: s,
+                            cmd,
+                            kind: ActionKind::SystemUi,
+                            label: label.to_string(),
+                        });
+                    }
+                }
+            };
+            let suffix = if pkg.is_empty() { "*".to_string() } else { pkg.clone() };
+            send(ui, "沉浸导航栏", format!("settings put global policy_control immersive.navigation={suffix}"));
+            send(ui, "沉浸状态栏", format!("settings put global policy_control immersive.status={suffix}"));
+            send(ui, "同时沉浸", format!("settings put global policy_control immersive.full={suffix}"));
+            send(ui, "全部恢复", "settings put global policy_control immersive.full=null".to_string());
+        });
+
+        ui.add_space(10.0);
+        ui.separator();
+        ui.label(RichText::new("快捷設定圖示數量（sysui_qqs_count）").strong());
+        ui.horizontal(|ui| {
+            ui.add(egui::DragValue::new(&mut self.qs_count_input).range(3..=9));
+            if ui.button("套用").clicked() {
+                if let (Some(adb), Some(s)) = (adb_opt.clone(), serial_opt.clone()) {
+                    action = Some(Job::Shell {
+                        adb,
+                        serial: s,
+                        cmd: format!("settings put secure sysui_qqs_count {}", self.qs_count_input),
+                        kind: ActionKind::SystemUi,
+                        label: "套用快捷設定圖示數量".to_string(),
+                    });
+                }
+            }
+            if ui.button("恢復預設").clicked() {
+                if let (Some(adb), Some(s)) = (adb_opt.clone(), serial_opt.clone()) {
+                    action = Some(Job::Shell {
+                        adb,
+                        serial: s,
+                        cmd: "settings delete secure sysui_qqs_count".to_string(),
+                        kind: ActionKind::SystemUi,
+                        label: "恢復快捷設定圖示數量".to_string(),
+                    });
+                }
+            }
+        });
+
+        ui.add_space(10.0);
+        ui.separator();
+        ui.label(RichText::new("圓角內容邊距（sysui_rounded_content_padding）").strong());
+        ui.horizontal(|ui| {
+            egui::ComboBox::from_id_salt("rounded_padding")
+                .selected_text(self.rounded_padding_choice.clone())
+                .width(110.0)
+                .show_ui(ui, |ui| {
+                    for opt in ["默认", "0", "5dp", "10dp", "15dp", "20dp", "30dp"] {
+                        ui.selectable_value(&mut self.rounded_padding_choice, opt.to_string(), opt);
+                    }
+                });
+            if ui.button("套用").clicked() {
+                let cmd = if self.rounded_padding_choice == "默认" {
+                    "settings delete secure sysui_rounded_content_padding".to_string()
+                } else {
+                    format!(
+                        "settings put secure sysui_rounded_content_padding {}",
+                        self.rounded_padding_choice.trim_end_matches("dp")
+                    )
+                };
+                if let (Some(adb), Some(s)) = (adb_opt.clone(), serial_opt.clone()) {
+                    action = Some(Job::Shell {
+                        adb,
+                        serial: s,
+                        cmd,
+                        kind: ActionKind::SystemUi,
+                        label: "套用圓角內容邊距".to_string(),
+                    });
+                }
+            }
+        });
+
+        ui.add_space(10.0);
+        ui.separator();
+        if ui.button("去除 WiFi 的 x 或 ！").clicked() {
+            if let (Some(adb), Some(s)) = (adb_opt.clone(), serial_opt.clone()) {
+                action = Some(Job::Shell {
+                    adb,
+                    serial: s,
+                    cmd: "settings put global captive_portal_http_url \"http://connect.rom.miui.com/generate_204\"; settings put global captive_portal_https_url \"https://connect.rom.miui.com/generate_204\"; settings put global time_zone Asia/Shanghai; settings put global ntp_server ntp1.aliyun.com".to_string(),
+                    kind: ActionKind::SystemUi,
+                    label: "去除 WiFi 的 x 或 ！".to_string(),
+                });
+            }
+        }
+        if let Some(j) = action {
+            self.submit(j);
+        }
+    }
+
     fn ui_battery(&mut self, ui: &mut egui::Ui) {
         let serial_opt = self.selected_serial.clone();
         let adb_opt = self.adb_resolved.clone();
@@ -1501,11 +1904,77 @@ impl GaojiApp {
                 }
             }
         });
+        ui.horizontal_wrapped(|ui| {
+            for (label, cmd, tip) in [
+                ("模擬 AC 充電", "dumpsys battery set ac 1", "模擬直流充電"),
+                ("模擬 USB 充電", "dumpsys battery set usb 1", "模擬 USB 充電"),
+                ("模擬無線充電", "dumpsys battery set wireless 1", "模擬無線充電"),
+                ("模擬非充電", "dumpsys battery set status 1", "模擬非充電"),
+            ] {
+                if ui.button(label).clicked() {
+                    if let Some(job) = make_shell(adb_opt.clone(), serial_opt.clone(), cmd.to_string(), ActionKind::Battery, tip) {
+                        action = Some(job);
+                    }
+                }
+            }
+        });
         if ui.button("重置電池狀態").clicked() {
             if let Some(job) = make_shell(adb_opt.clone(), serial_opt.clone(), "dumpsys battery reset".to_string(), ActionKind::Battery, "重置電池狀態") {
                 confirm_req = Some(ConfirmRequest { message: "確定要重置電池狀態嗎？".to_string(), job });
             }
         }
+
+        ui.add_space(10.0);
+        ui.separator();
+        ui.label(RichText::new("自動統計（CSV：時間,電量,溫度[,功率W]）").strong());
+        let mut toggle_stats = false;
+        ui.horizontal(|ui| {
+            ui.label("間隔");
+            egui::ComboBox::from_id_salt("battery_stats_interval")
+                .selected_text(format!("{}s", self.battery_stats_interval_s))
+                .width(70.0)
+                .show_ui(ui, |ui| {
+                    for sec in [1u32, 3, 5, 10, 30, 60] {
+                        ui.selectable_value(&mut self.battery_stats_interval_s, sec, format!("{sec}s"));
+                    }
+                });
+            ui.checkbox(&mut self.battery_stats_record_power, "記錄充電功率（需 com.jamcz.powerdumper）");
+            let btn_text = if self.battery_stats_active { "停止" } else { "开始" };
+            if ui.button(btn_text).clicked() {
+                toggle_stats = true;
+            }
+            if self.battery_stats_loading {
+                ui.spinner();
+            }
+        });
+        if toggle_stats {
+            if self.battery_stats_active {
+                self.battery_stats_active = false;
+                self.battery_stats_last_tick = None;
+                self.set_status("電池統計已停止");
+            } else if self.can_operate() {
+                self.battery_stats_output.clear();
+                self.battery_stats_active = true;
+                self.battery_stats_next_secs = 0;
+                self.battery_stats_last_tick = Some(Instant::now());
+                self.battery_stats_loading = true;
+                if let (Some(adb), Some(serial)) = (adb_opt.clone(), serial_opt.clone()) {
+                    self.submit(Job::BatterySample {
+                        adb,
+                        serial,
+                        record_power: self.battery_stats_record_power,
+                    });
+                }
+            }
+        }
+        ui.add(
+            egui::TextEdit::multiline(&mut self.battery_stats_output)
+                .code_editor()
+                .desired_rows(8)
+                .desired_width(f32::INFINITY)
+                .interactive(false),
+        );
+
         if let Some(j) = action {
             self.submit(j);
         }
@@ -1710,13 +2179,13 @@ impl GaojiApp {
         let can_run = self.can_operate();
         let mut run = false;
         ui.heading("ADB 終端");
-        ui.label(RichText::new("直接執行 adb -s <裝置> shell <指令>，輸出會顯示在下方。").weak());
+        ui.label(RichText::new("可輸入完整 adb 命令（如 adb devices、adb -s <裝置> shell getprop）；未以 adb 開頭時自動以 adb shell 執行。").weak());
         ui.add_space(4.0);
         ui.horizontal(|ui| {
-            ui.label("$ adb shell");
+            ui.label("adb 命令");
             let resp = ui.add(
                 egui::TextEdit::singleline(&mut self.terminal_input)
-                    .hint_text("例如 getprop ro.product.model")
+                    .hint_text("adb devices 或 getprop ro.product.model")
                     .desired_width(620.0),
             );
             let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
@@ -1732,15 +2201,31 @@ impl GaojiApp {
         });
         if run && can_run && !self.terminal_input.trim().is_empty() {
             if let (Some(adb), Some(s)) = (adb_opt, serial_opt) {
+                if self.settings.clear_output {
+                    self.terminal_output.clear();
+                }
                 let cmd = self.terminal_input.trim().to_string();
                 self.terminal_busy = true;
-                self.submit(Job::Shell {
-                    adb,
-                    serial: s,
-                    label: cmd.clone(),
-                    cmd,
-                    kind: ActionKind::Terminal,
-                });
+                if cmd.eq_ignore_ascii_case("adb") || cmd.to_ascii_lowercase().starts_with("adb ") {
+                    let parts = crate::adb::split_command_line(&cmd);
+                    let args: Vec<String> = if parts.first().map(|p| p.eq_ignore_ascii_case("adb") || p.to_ascii_lowercase().ends_with("adb.exe")).unwrap_or(false) {
+                        parts.into_iter().skip(1).collect()
+                    } else { parts };
+                    if args.is_empty() {
+                        self.terminal_busy = false;
+                        self.set_error("adb 後面的命令為空！");
+                    } else {
+                        self.submit(Job::AdbCommand { adb, args, label: cmd, serial: s });
+                    }
+                } else {
+                    self.submit(Job::Shell {
+                        adb,
+                        serial: s,
+                        label: cmd.clone(),
+                        cmd,
+                        kind: ActionKind::Terminal,
+                    });
+                }
             }
         }
         ui.add_space(6.0);
@@ -1840,6 +2325,38 @@ impl GaojiApp {
             ctx.set_theme(if dark { egui::ThemePreference::Dark } else { egui::ThemePreference::Light });
             let _ = save_settings(&self.settings);
         }
+        let mut allow_dg = self.settings.allow_downgrade;
+        if ui.checkbox(&mut allow_dg, "允許降級安裝（adb install -r -d）").changed() {
+            self.settings.allow_downgrade = allow_dg;
+            let _ = save_settings(&self.settings);
+        }
+        let mut clear_in = self.settings.clear_input;
+        if ui.checkbox(&mut clear_in, "ADB 終端執行後清空輸入").changed() {
+            self.settings.clear_input = clear_in;
+            let _ = save_settings(&self.settings);
+        }
+        let mut clear_out = self.settings.clear_output;
+        if ui.checkbox(&mut clear_out, "ADB 終端執行前清空輸出").changed() {
+            self.settings.clear_output = clear_out;
+            let _ = save_settings(&self.settings);
+        }
+        ui.horizontal(|ui| {
+            ui.label("預設啟動頁");
+            let mut start = self.settings.start_page.min(TABS.len() - 1);
+            let before = start;
+            egui::ComboBox::from_id_salt("start_page")
+                .selected_text(TABS[start].1)
+                .width(140.0)
+                .show_ui(ui, |ui| {
+                    for (i, (_, label)) in TABS.iter().enumerate() {
+                        ui.selectable_value(&mut start, i, *label);
+                    }
+                });
+            if start != before {
+                self.settings.start_page = start;
+                let _ = save_settings(&self.settings);
+            }
+        });
 
         ui.add_space(12.0);
         ui.separator();
@@ -1916,6 +2433,7 @@ impl eframe::App for GaojiApp {
         while let Ok(resp) = self.ev_rx.try_recv() {
             self.handle_response(ctx, resp);
         }
+        self.tick_battery_stats(ctx);
         self.maybe_load_tab();
         self.top_panel(ctx);
         self.nav_panel(ctx);
@@ -1950,6 +2468,18 @@ mod tests {
         latch.on_success();
         assert!(auto_load_needed(false, false, &latch));
         assert!(!auto_load_needed(true, false, &latch), "already loaded data must not auto-refetch");
+    }
+
+    #[test]
+    fn icon_hide_selection_roundtrips_blacklist_tokens() {
+        let sel = IconHideSelection::from_blacklist("rotate,ime,clock,wifi,battery,cast");
+        assert!(sel.clock && sel.wifi && sel.battery && sel.cast);
+        assert!(!sel.nfc && !sel.bluetooth);
+        let out = sel.to_blacklist();
+        assert!(out.contains("rotate"), "{out}");
+        assert!(out.contains("clock"), "{out}");
+        assert!(out.contains("cast"), "{out}");
+        assert!(!out.contains("nfc"), "{out}");
     }
 
     #[test]

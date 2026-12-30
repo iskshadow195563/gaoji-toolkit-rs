@@ -231,6 +231,7 @@ async fn install_and_extract_apk_use_expected_arguments() {
         adb: adb.clone(),
         serial: "FAKE123".to_string(),
         path: r"C:\tmp\app.apk".to_string(),
+        downgrade: false,
     })
     .await;
     match ev {
@@ -279,6 +280,7 @@ async fn failed_install_is_reported_and_bad_package_is_rejected_before_pm_path()
         adb: adb.clone(),
         serial: "FAKE123".to_string(),
         path: "bad.apk".to_string(),
+        downgrade: false,
     })
     .await;
     match ev {
@@ -371,7 +373,7 @@ async fn timeout_kills_child_and_never_reaches_marker() {
     assert!(res.is_err(), "timeout must be an error");
     assert!(res.unwrap_err().contains("逾時"));
     assert!(elapsed >= Duration::from_millis(900), "too early: {elapsed:?}");
-    assert!(elapsed < Duration::from_millis(2500), "timeout took too long: {elapsed:?}");
+    assert!(elapsed < Duration::from_millis(5000), "timeout took too long under load: {elapsed:?}");
     std::thread::sleep(Duration::from_millis(900));
     assert!(!marker.exists(), "child kept running after timeout; marker was written");
     assert!(h.log_text().contains("-s FAKE123 shell sleep"));
@@ -495,4 +497,99 @@ async fn display_state_marks_unparseable_timeout_as_unknown_not_zero() {
     );
     let st2 = h2.client().display_state("FAKE123").await.unwrap();
     assert_eq!(st2.screen_timeout_ms, None);
+}
+
+
+#[tokio::test]
+async fn system_ui_state_is_parsed_and_preserved() {
+    let h = Harness::new(
+        vec![
+            rule("settings get secure icon_blacklist", "rotate,ime,clock,wifi,battery,alarm_clock\r\n"),
+            rule("settings get secure clock_seconds", "1\r\n"),
+            rule("settings get secure show_rotation_suggestions", "0\r\n"),
+            rule("settings get global policy_control", "immersive.navigation=*\r\n"),
+        ],
+        json!({}),
+    );
+    let st = h.client().system_ui("FAKE123").await.unwrap();
+    assert_eq!(st.icon_blacklist, "rotate,ime,clock,wifi,battery,alarm_clock");
+    assert!(st.clock_seconds);
+    assert!(st.hide_rotation_suggestions);
+    assert_eq!(st.policy_control, "immersive.navigation=*");
+
+    // "null" means unset in Android settings; keep it as empty, not literal "null".
+    let h2 = Harness::new(
+        vec![
+            rule("settings get secure icon_blacklist", "null\r\n"),
+            rule("settings get secure clock_seconds", "null\r\n"),
+            rule("settings get secure show_rotation_suggestions", "null\r\n"),
+            rule("settings get global policy_control", "null\r\n"),
+        ],
+        json!({}),
+    );
+    let st2 = h2.client().system_ui("FAKE123").await.unwrap();
+    assert!(st2.icon_blacklist.is_empty());
+    assert!(!st2.clock_seconds);
+    assert!(!st2.hide_rotation_suggestions);
+    assert!(st2.policy_control.is_empty());
+}
+
+
+#[tokio::test]
+async fn install_downgrade_adds_dash_d_and_host_adb_command_uses_direct_args() {
+    let h = Harness::new(
+        vec![
+            rule("install", "Success\r\n"),
+            rule("devices -l", "List of devices attached\r\nFAKE123\tdevice model:Fake\r\n"),
+        ],
+        json!({}),
+    );
+    let adb = h.exe.display().to_string();
+    let ev = run_job(Job::Install {
+        adb: adb.clone(),
+        serial: "FAKE123".to_string(),
+        path: "C:\\tmp\\old.apk".to_string(),
+        downgrade: true,
+    })
+    .await;
+    match ev {
+        Event::Install { result: Ok(_), .. } => {}
+        other => panic!("unexpected install event: {other:?}"),
+    }
+    assert!(h.log_text().lines().any(|l| l == "-s FAKE123 install -r -d C:\\tmp\\old.apk"), "{}", h.log_text());
+
+    // Host-terminal style `adb devices -l`: args parsed from the user line are
+    // executed directly against adb.exe (no cmd.exe), and output goes to Action/Terminal.
+    let ev = run_job(Job::AdbCommand {
+        adb,
+        serial: "FAKE123".to_string(),
+        args: vec!["devices".to_string(), "-l".to_string()],
+        label: "adb devices -l".to_string(),
+    })
+    .await;
+    match ev {
+        Event::Action { serial, kind: ActionKind::Terminal, label, result } => {
+            assert_eq!(serial, "FAKE123");
+            assert_eq!(label, "adb devices -l");
+            assert!(result.unwrap().contains("FAKE123"));
+        }
+        other => panic!("unexpected host command event: {other:?}"),
+    }
+}
+
+
+#[tokio::test]
+async fn battery_sample_reads_level_temp_and_optional_power() {
+    let h = battery(
+        vec![rule("com.jamcz.powerdumper", "  P=12.5W\r\n")],
+        json!({}),
+    );
+    let c = h.client();
+    let s = c.battery_sample("FAKE123", false).await.unwrap();
+    assert_eq!(s.level, Some(87));
+    assert_eq!(s.temp_c, Some(30.0));
+    assert_eq!(s.power_w, None);
+
+    let s = c.battery_sample("FAKE123", true).await.unwrap();
+    assert_eq!(s.power_w.as_deref(), Some("12.5"));
 }

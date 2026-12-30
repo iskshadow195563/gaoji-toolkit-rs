@@ -1,4 +1,4 @@
-# v0.3.1 驗證紀錄
+# v0.4.0 開發中驗證紀錄
 
 日期：2026-12-31（Asia/Hong_Kong）
 環境：Windows 11（x64）、Rust 1.98、Redmi Note 10 Pro（Android 13）USB、SDK adb 37.0.3。
@@ -9,7 +9,7 @@
 cargo test --locked
 ```
 
-結果：**14 個單元測試 + 13 個整合測試全部通過（27 passed, 0 failed）**。
+結果：**16 個單元測試 + 16 個整合測試全部通過（32 passed, 0 failed）**。
 
 - 單元測試：`adb.rs` 命令建構確認不經 `cmd.exe`、CPU 頻率 kHz→MHz 換算、明確不存在的自訂 adb 路徑被拒絕、套件名稱驗證；`model.rs` 裝置／getprop／電池（忽略 Max charging voltage）／wm override／套件解析、螢幕逾時 `2147483647 ms` →「永不（系統最大值）」、未知逾時 `None`、`trim_output_tail` 多位元組中文截尾保持合法 UTF-8；`jobs.rs` 的 `RequestTracker` 世代過濾（只接受每主題最新請求、切換裝置時丟棄所有裝置主題、adb 失效時全部失效）；`ui.rs` 的 `RetryLatch`／`auto_load_needed` 失敗鎖定（手動重試或重新進入分頁才解除）與在線裝置判斷（offline／unauthorized／不存在 → 不可操作）。
 - 假 adb 整合測試（`tests/adb_integration.rs`，使用 `src/bin/fake-adb.rs`）：
@@ -77,6 +77,7 @@ SELFTEST_DEVICE: PASS
 - **v0.3.1 失敗鎖定實測**：用假 adb（settings get 回傳 error: permission denied）啟動 release GUI，點入「顯示與系統」：0.6 秒後日誌有 8 行（devices + overview 4 條 + display 3 條，其中 settings get 1 次），之後每 0.6 秒取樣到 4.8 秒仍維持 8 行／settings get 1 次，證明失敗後沒有自動重試迴圈；GUI 顯示「尚未成功讀取顯示設定；為避免誤寫，套用表單已停用。請按『重新讀取』取得目前值。」且整個套用表單未出現。
 - **v0.3.1 顯示未知逾時**：真機/假 adb 測試 `null` 與 `not-a-number` 都回傳 `None`，不是 0；真機 2147483647 仍為「永不（系統最大值）」。
 - **v0.3.1 多字節輸出截尾**：單元測試以 `"中".repeat(70_000)`（210,000 bytes）截到 100,001 bytes，結果 99,999 bytes 且全部字元合法（不會 panic）。
+- **v0.4.0 新增**：SystemUi 解析與圖示黑名單 roundtrip、電池取樣（含功率）、安裝降級 `-r -d`、主機 `adb` 命令參數、腳本執行與輸入模擬整合測試；release GUI 已實際打開「系統介面」分頁載入真機設定（截圖 `target/gui_systemui.png`）。
 
 ## 4. 乾淨 checkout 的 CI 等效驗證
 

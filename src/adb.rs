@@ -145,6 +145,62 @@ impl AdbClient {
         })
     }
 
+    pub async fn system_ui(&self, serial: &str) -> Result<SystemUiState, String> {
+        let norm = |s: String| {
+            let t = s.trim().to_string();
+            if t == "null" { String::new() } else { t }
+        };
+        let (icons, clock, rot, policy) = tokio::try_join!(
+            self.shell(serial, "settings get secure icon_blacklist", 15),
+            self.shell(serial, "settings get secure clock_seconds", 15),
+            self.shell(serial, "settings get secure show_rotation_suggestions", 15),
+            self.shell(serial, "settings get global policy_control", 15),
+        )?;
+        Ok(SystemUiState {
+            icon_blacklist: norm(icons),
+            clock_seconds: clock.trim() == "1",
+            hide_rotation_suggestions: rot.trim() == "0",
+            policy_control: norm(policy),
+        })
+    }
+
+    /// One sample for the auto battery statistics feature.
+    /// Optionally queries com.jamcz.powerdumper for the charging power in watts
+    /// (same external app the original v11 uses).
+    pub async fn battery_sample(&self, serial: &str, record_power: bool) -> Result<BatterySample, String> {
+        let out = self.shell(serial, "dumpsys battery", 20).await?;
+        let b = parse_battery(&out);
+        let power_w = if record_power {
+            match self
+                .shell(
+                    serial,
+                    "dumpsys activity com.jamcz.powerdumper/.MainActivity power | findstr P=",
+                    20,
+                )
+                .await
+            {
+                Ok(p) => {
+                    let value = p
+                        .split("P=")
+                        .nth(1)
+                        .unwrap_or("")
+                        .trim()
+                        .trim_end_matches('W')
+                        .to_string();
+                    Some(if value.is_empty() { "N/A".to_string() } else { value })
+                }
+                Err(_) => Some("N/A".to_string()),
+            }
+        } else {
+            None
+        };
+        Ok(BatterySample {
+            level: b.level,
+            temp_c: b.temperature_c,
+            power_w,
+        })
+    }
+
     pub async fn packages(&self, serial: &str, filter: PackageFilter) -> Result<Vec<String>, String> {
         let out = self.shell(serial, filter.command(), 40).await?;
         let mut v = parse_packages(&out);
@@ -200,8 +256,12 @@ impl AdbClient {
         }
     }
 
-    pub async fn install_apk(&self, serial: &str, path: &str) -> Result<String, String> {
-        let args = ["-s", serial, "install", "-r", path];
+    pub async fn install_apk(&self, serial: &str, path: &str, downgrade: bool) -> Result<String, String> {
+        let mut args: Vec<&str> = vec!["-s", serial, "install", "-r"];
+        if downgrade {
+            args.push("-d");
+        }
+        args.push(path);
         let out = self.run(&args, 240).await?;
         let text = format!("{}{}", out.stdout, out.stderr);
         if out.ok && text.contains("Success") {
@@ -277,6 +337,43 @@ pub fn parse_cpu_freq_mhz(text: &str) -> Vec<u32> {
         .filter(|khz| *khz > 0)
         .map(|khz| (khz / 1000) as u32)
         .collect()
+}
+
+/// Minimal command-line tokenizer for the ADB terminal (single/double quotes).
+pub fn split_command_line(input: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut quote: Option<char> = None;
+    let mut has = false;
+    for ch in input.chars() {
+        match quote {
+            Some(q) => {
+                if ch == q {
+                    quote = None;
+                } else {
+                    cur.push(ch);
+                }
+            }
+            None => {
+                if ch == '\'' || ch == '"' {
+                    quote = Some(ch);
+                    has = true;
+                } else if ch.is_whitespace() {
+                    if has {
+                        out.push(std::mem::take(&mut cur));
+                        has = false;
+                    }
+                } else {
+                    cur.push(ch);
+                    has = true;
+                }
+            }
+        }
+    }
+    if has {
+        out.push(cur);
+    }
+    out
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -402,6 +499,14 @@ mod tests {
         let table = "300000 1800000 2400000 3000000 \n";
         assert_eq!(parse_cpu_freq_mhz(table), vec![300, 1800, 2400, 3000]);
         assert!(parse_cpu_freq_mhz("cat: No such file or directory").is_empty());
+    }
+
+    #[test]
+    fn command_line_tokenizer_handles_quotes() {
+        assert_eq!(split_command_line("devices -l"), vec!["devices", "-l"]);
+        assert_eq!(split_command_line("shell \"echo hello world\""), vec!["shell", "echo hello world"]);
+        assert_eq!(split_command_line("install -r 'C:\\my apps\\a.apk'"), vec!["install", "-r", "C:\\my apps\\a.apk"]);
+        assert!(split_command_line("   ").is_empty());
     }
 
     #[test]

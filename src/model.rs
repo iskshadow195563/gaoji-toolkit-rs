@@ -89,6 +89,21 @@ pub struct DisplayState {
     pub screen_timeout_ms: Option<u32>,
 }
 
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SystemUiState {
+    pub icon_blacklist: String,
+    pub clock_seconds: bool,
+    pub hide_rotation_suggestions: bool,
+    pub policy_control: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct BatterySample {
+    pub level: Option<u32>,
+    pub temp_c: Option<f32>,
+    pub power_w: Option<String>,
+}
+
 pub fn parse_devices(text: &str) -> Vec<Device> {
     let mut out = Vec::new();
     for line in text.lines() {
