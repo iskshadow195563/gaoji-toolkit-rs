@@ -100,7 +100,15 @@ SELFTEST_DEVICE: PASS
     - 一次性提示：`is_xiaomi_brand` 覆蓋 Redmi／Xiaomi／BlackShark 與非小米品牌單元測試；首次讀到裝置資訊時顯示 MIUI/HyperOS USB 安全設定提醒並持久化 `miSafeDebug`；啟動 10 秒計時（只請求必要重繪）顯示永久免費提示，按鈕開啟 `https://www.jamcz.com` 與 `https://space.bilibili.com/251013709`，寫入 `showAlwaysFreeDiag=false`。
     - 應用名稱／圖示：`tests/apk_metadata.rs` 以 `apk-info` crate 的 Apache-2.0 `clean.apk` fixture 解析出 `application label = "Tiny App for CTS"`；假 adb 測試 `Job::AppMetadata` 透過 `pm path` + `pull` 複製 fixture 到快取、解析 label、刪除暫存 APK；adaptive icon fallback 單元測試覆蓋最高密度 legacy mipmap 選擇與 foreground/background 排除；真機 `--selftest-device` 對 `com.android.shell` 成功輸出 `app metadata: label=Shell icon_bytes=138`（由 adaptive XML fallback 取得 legacy PNG）。
     - 設定預設：`settings_defaults_match_original_application_settings` 鎖定 `autoFill=true`、`showAndroid10=true`、`showAlwaysFreeDiag=true`、`miSafeDebug=false`、`assHelp=false`、PushToPc 系列 false、`pushFilePath=/sdcard/`、`DThemeNum=3`、`StartPageIndex=0`。
-  - **GUI 視覺驗證限制（2026-12-31 04:40 之後）**：本機桌面環境此時起所有 eframe GUI（包括未修改、先前已截圖驗證的 v0.3.1 可執行檔）都只顯示白色 client area；程式仍執行 update 與前景輪詢、無 panic，DWM composition 正常、Windows 圖形驅動重置無效。屬執行環境回歸而非本批程式造成，故本批新 UI 尚未取得可用的視覺截圖；待桌面環境恢復後需補做 Apps／無級調節／首頁的 release GUI 截圖。
+  - **GUI 白窗與 wgpu 驗證（v0.4.0）**：2026-12-31 04:40 後本機預設 glow renderer 的所有 eframe GUI（含未修改、先前已驗證的 v0.3.1 binary）皆白窗；程式 update、adb 前景輪詢正常且無 panic，DWM 正常。已加入可選 `--features wgpu_renderer`（`eframe/wgpu`，不影響預設 glow 建置），以 `target/wgpu-target/release/gaoji-toolkit.exe` 實測七個原版分頁 release GUI 全部正常渲染並截圖：
+    - `target/gui_overview_wgpu.png`：首頁 ODM、主板 ID、內核、閃存 UFS、已開機 1天1時1分。
+    - `target/gui_apps_meta_wgpu.png`：Apps 頁、自動填充開啟、前景套件、Google 18 選項；假 adb pull fixture 後，選取項顯示解析 label「Tiny App for CTS」並寫回清單顯示「名稱 · 套件」。
+    - `target/gui_display_wgpu.png`：顯示控制、DPI/dp 密度、最小寬度 dp、原版按鍵列、進階截圖預覽。
+    - `target/gui_nolevel_wgpu.png`：無級調節三組動畫＋字體滑桿、鎖屏 60 秒。
+    - `target/gui_scripts_wgpu.png`：原版控机腳本分頁（demo.bat 清單）。
+    - `target/gui_settings_wgpu.png`：主題 3/5、8 個預設啟動頁、推送/截屏/終端設定。
+    - `target/gui_about_wgpu.png`：原版版本資訊、免責／永久免費／版權、七個作者連結。
+    - 以上截圖均為本機 `target/` 產物（未提交進 git），用於視覺驗證；預設 glow 路徑的程式碼未變更。
 
 ## 4. 乾淨 checkout 的 CI 等效驗證
 

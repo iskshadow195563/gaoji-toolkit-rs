@@ -86,6 +86,16 @@ Rust 版的對應設計：
 - 手機開啟「開發者選項 → USB 偵錯」，接線後在手機允許偵錯金鑰。
 - 從 GitHub Releases 下載 `gaoji-toolkit.exe` 直接執行（無需安裝）。
 
+### GUI 白窗時的替代渲染器
+
+預設使用 eframe 的 OpenGL（glow）renderer。若在特定遠端桌面／顯卡環境出現 client area 全白、但程式仍持續執行與 adb 輪詢的情況，可改用可選的 wgpu（DX12）renderer 建置：
+
+```powershell
+cargo build --release --features wgpu_renderer
+```
+
+本環境曾出現 glow 白窗（連未修改的舊 v0.3.1 binary 也相同）；本輪已用 `wgpu_renderer` 成功驗證七個原版分頁的 release GUI 截圖（`target/gui_*_wgpu.png`，本機產物）。
+
 > 注意：本工具部分功能會修改手機系統設定（解析度、密度、動畫、電池模擬）或移除／停用應用程式。使用前請自行備份；每個破壞性動作都有確認對話框。
 
 ## 從原始碼建置

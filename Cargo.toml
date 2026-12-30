@@ -23,6 +23,12 @@ apk-info = "1.1.1"
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.58", features = ["Win32_Foundation", "Win32_UI_Controls_Dialogs"] }
 
+[features]
+default = []
+# Optional renderer for environments where the default OpenGL (glow) viewport
+# is unavailable. Normal builds keep the lighter glow renderer.
+wgpu_renderer = ["eframe/wgpu"]
+
 [profile.release]
 opt-level = "z"
 lto = true

@@ -16,7 +16,12 @@ fn main() -> eframe::Result<()> {
         }
         return Ok(());
     }
+    #[cfg(feature = "wgpu_renderer")]
+    let renderer = eframe::Renderer::Wgpu;
+    #[cfg(not(feature = "wgpu_renderer"))]
+    let renderer = eframe::Renderer::Glow;
     let options = eframe::NativeOptions {
+        renderer,
         viewport: eframe::egui::ViewportBuilder::default()
             .with_inner_size([1180.0, 760.0])
             .with_min_inner_size([900.0, 600.0])
