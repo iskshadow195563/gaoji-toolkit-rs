@@ -9,7 +9,7 @@
 cargo test --locked
 ```
 
-結果：**25 個單元測試 + 16 個整合測試全部通過（41 passed, 0 failed）**。
+結果：**32 個單元測試 + 21 個整合測試全部通過（53 passed, 0 failed）**。
 
 - 單元測試：`adb.rs` 命令建構確認不經 `cmd.exe`、CPU 頻率 kHz→MHz 換算、明確不存在的自訂 adb 路徑被拒絕、套件名稱驗證；`model.rs` 裝置／getprop／電池（忽略 Max charging voltage）／wm override／套件解析、螢幕逾時 `2147483647 ms` →「永不（系統最大值）」、未知逾時 `None`、`trim_output_tail` 多位元組中文截尾保持合法 UTF-8；`jobs.rs` 的 `RequestTracker` 世代過濾（只接受每主題最新請求、切換裝置時丟棄所有裝置主題、adb 失效時全部失效）；`ui.rs` 的 `RetryLatch`／`auto_load_needed` 失敗鎖定（手動重試或重新進入分頁才解除）與在線裝置判斷（offline／unauthorized／不存在 → 不可操作）。
 - 假 adb 整合測試（`tests/adb_integration.rs`，使用 `src/bin/fake-adb.rs`）：
@@ -81,6 +81,16 @@ SELFTEST_DEVICE: PASS
 - **v0.4.0 控機腳本（.bat 工作流）**：
   - 9 個 `script_gen` 單元測試逐字驗證原版模板與片段：新建腳本模板、6 個 keySimu 片段（含 `keyevent 3 ` 尾隨空格、164 靜音、手機端 `screencap -p /sdcard/screen.png`）、runCtl 自訂延時與 `If %n%==6 goto  nn` 迴圈、4 個軟體控制片段、5 個系統控制片段（Recovery/Fastboot 無 `-s`、`adb reboot fastboot`）、觸控點擊／長按／滑動、指針座標兩空格命令、AutoDelay 固定區塊；另驗證選區取代／游標插入與多位元組字元索引、CRLF 正規化、ScriptStore 清單／讀寫／UTF-8 無 BOM／拒絕路徑穿越／拒絕覆寫、以及實際呼叫 Windows `cmd.exe` 執行含空格與中文檔名的 `.bat`。
   - 假 adb release GUI 端到端（`target/script_gui_test.py`，本機產物不提交）：載入 `demo.bat` → 勾選「自动延时」→ 按鍵模擬「主页」→ 編輯區末尾出現 `adb -s FAKE123 shell input keyevent 3 `／`echo 模拟主页键` ＋ `choice /t 1 /d y /n >nul ` 區塊 → 按「保存并运行」→ 檔案以 CRLF 寫回、狀態列顯示「已启动」、`.bat` 內 `echo run_ok>"...marker.txt"` 實際產生 marker。另一個 `select.bat` 先按 Ctrl+A 全選再插入「返回」片段，寫回檔案**只剩** `adb -s FAKE123 shell input keyevent 4 `／`echo 返回键`，證明 GUI 使用取代選區而非固定附加檔尾。截圖：`target/gui_script_inserted.png`、`target/gui_script_saved.png`、`target/gui_script_replaced.png`。
+  - **v0.4.0 應用管理／首頁／無級調節（本機自動化與單元／整合證據）**：
+    - Google 18 套件（框架／服務／備份／播客／One／Pay／Youtube／Chrome／鍵盤／商店／音樂／電影／雲盤／Duo／地圖／相簿／搜尋／郵箱）逐項 `pm enable`／`pm disable-user`，無確認、不寫操作歷史；假 adb 驗證命令順序與不帶 `--user 0`。
+    - 前景套件：原版 `dumpsys window | findstr mCurrentFocus` 解析器測試（正常與 `mCurrentFocus=null`）；UI 只在 Apps 分頁且裝置在線時每秒提交一次，假 adb 日誌已觀察到重複輪詢；離開分頁後 `tick_foreground` 直接停止排程（程式碼路徑）。
+    - 多檔安裝：`install <apk>`（關閉降級）、`install --bypass-low-target-sdk-block -r -d <apk>`（開啟降級＋SDK>33），以假 adb 驗證精確 argv、成功／失敗計數、`Log\file.txt` 內容；多檔推送驗證 `<push_path><filename>` 拼接與「stdout 含 pushed」判定。
+    - 操作歷史：`\r\nYYYY-MM-DD_HH:mm:ss     <op>     <pkg>` 逐字元測試、UTF-8 無 BOM、追加；「操作记录」不存在檔案時顯示「没有任何操作记录！」。
+    - 提取 APK 以 `versionName=` 命名 `ApkExt\<pkg>_<version>.apk`；`versionName` 缺失時回退 `<pkg>.apk`（整合測試）。
+    - 軟體資訊 `dumpsys package ... | findstr version/primaryCpuAbi`；卸載鎖 SDK 25–35 transaction code 對照表與 `service call package` 雙空格命令，含查詢→確認→設定→再查流程（整合測試）。
+    - 首頁無線 ADB 命令序列：`ip addr ... | findstr inet` → `adb tcpip 5555` → `adb connect <ip>`；斷開 `adb -s <serial> disconnect <serial>`（整合測試）。
+    - 無級調節純函式：滑桿 0..100 × 0.04 換算（0／0.04／1／1.2／3／4x）與逾時秒數格式（60000ms→60、2147483647→2147483.647）單元測試；UI 指令為 `settings put system font_scale`、`settings put global window_animation_scale|transition_animation_scale|animator_duration_scale`，鎖屏套用 `screen_off_timeout = 秒 × 1000` 且保留確認。
+  - **GUI 視覺驗證限制（2026-12-31 04:40 之後）**：本機桌面環境此時起所有 eframe GUI（包括未修改、先前已截圖驗證的 v0.3.1 可執行檔）都只顯示白色 client area；程式仍執行 update 與前景輪詢、無 panic，DWM composition 正常、Windows 圖形驅動重置無效。屬執行環境回歸而非本批程式造成，故本批新 UI 尚未取得可用的視覺截圖；待桌面環境恢復後需補做 Apps／無級調節／首頁的 release GUI 截圖。
 
 ## 4. 乾淨 checkout 的 CI 等效驗證
 

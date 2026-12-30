@@ -256,9 +256,19 @@ impl AdbClient {
         }
     }
 
-    pub async fn install_apk(&self, serial: &str, path: &str, downgrade: bool) -> Result<String, String> {
-        let mut args: Vec<&str> = vec!["-s", serial, "install", "-r"];
+    pub async fn install_apk(
+        &self,
+        serial: &str,
+        path: &str,
+        downgrade: bool,
+        bypass_low_sdk: bool,
+    ) -> Result<String, String> {
+        let mut args: Vec<&str> = vec!["-s", serial, "install"];
+        if bypass_low_sdk {
+            args.push("--bypass-low-target-sdk-block");
+        }
         if downgrade {
+            args.push("-r");
             args.push("-d");
         }
         args.push(path);
@@ -266,6 +276,135 @@ impl AdbClient {
         let text = format!("{}{}", out.stdout, out.stderr);
         if out.ok && text.contains("Success") {
             Ok("安裝成功".to_string())
+        } else {
+            Err(text.trim().to_string())
+        }
+    }
+
+    /// `adb -s <serial> push <local> <remote>` for the original "发送文件"
+    /// flow. The original considers the transfer successful only when adb's
+    /// stdout contains "pushed".
+    pub async fn push_file(
+        &self,
+        serial: &str,
+        local: &str,
+        remote: &str,
+    ) -> Result<String, String> {
+        let args = ["-s", serial, "push", local, remote];
+        let out = self.run(&args, 240).await?;
+        let text = format!("{}{}", out.stdout, out.stderr);
+        if out.ok && out.stdout.to_lowercase().contains("pushed") {
+            Ok("已推送".to_string())
+        } else {
+            Err(text.trim().to_string())
+        }
+    }
+
+    pub async fn foreground_package(
+        &self,
+        serial: &str,
+    ) -> Result<(String, String), String> {
+        let dump = self
+            .shell(serial, "dumpsys window | findstr mCurrentFocus", 15)
+            .await?;
+        Ok(crate::original_ops::parse_foreground_package(&dump))
+    }
+
+    /// Original ExtApkThread fetches `versionName=` to name the pulled APK
+    /// `<pkg>_<version>.apk`. Missing/unparseable versions fall back to the
+    /// package name only.
+    pub async fn version_name(&self, serial: &str, pkg: &str) -> Result<String, String> {
+        let out = self
+            .shell(
+                serial,
+                &format!("dumpsys package {pkg} | findstr \"versionName=\""),
+                15,
+            )
+            .await?;
+        out.split("versionName=")
+            .nth(1)
+            .and_then(|rest| rest.split_whitespace().next())
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+            .ok_or_else(|| "無法解析 versionName".to_string())
+    }
+
+    /// Version / SDK / ABI information shown by the original "软件信息"
+    /// button (two `dumpsys package ... | findstr` queries).
+    pub async fn package_info(&self, serial: &str, pkg: &str) -> Result<String, String> {
+        if !is_valid_package_name(pkg) {
+            return Err("套件名稱不合法".to_string());
+        }
+        let version_cmd = format!("dumpsys package {pkg} | findstr \"version\"");
+        let abi_cmd = format!("dumpsys package {pkg} | findstr \"primaryCpuAbi\"");
+        let (versions, abi) = tokio::try_join!(
+            self.shell(serial, &version_cmd, 20),
+            self.shell(serial, &abi_cmd, 20)
+        )?;
+        if versions.trim().is_empty() && abi.trim().is_empty() {
+            return Err(format!("{pkg}不存在，请检查包名！"));
+        }
+        let clean = |s: String| {
+            s.lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty())
+                .collect::<Vec<_>>()
+                .join("\r\n")
+        };
+        let mut out = clean(versions);
+        let abi = clean(abi);
+        if !abi.is_empty() {
+            if !out.is_empty() {
+                out.push_str("\r\n");
+            }
+            out.push_str(&abi);
+        }
+        Ok(out)
+    }
+
+    async fn wireless_ip(&self, serial: &str) -> Result<String, String> {
+        let out = self
+            .shell(
+                serial,
+                "ip addr show to 0.0.0.0/0 scope global | findstr inet",
+                15,
+            )
+            .await?;
+        out.lines()
+            .find_map(|line| {
+                line.split("inet ")
+                    .nth(1)
+                    .and_then(|rest| rest.split('/').next())
+                    .map(|ip| ip.trim().to_string())
+                    .filter(|ip| !ip.is_empty())
+            })
+            .ok_or_else(|| format!("無法取得手機 IP：{}", out.trim()))
+    }
+
+    /// Original `RunLABADB`: phone IP, `adb tcpip 5555`, then
+    /// `adb connect <ip>`. It intentionally mirrors the original commands
+    /// (tcpip/connect are not prefixed with `-s`).
+    pub async fn wireless_enable(&self, serial: &str) -> Result<String, String> {
+        let ip = self.wireless_ip(serial).await?;
+        let tcp = self.run(&["tcpip", "5555"], 20).await?;
+        let tcp_text = format!("{}{}", tcp.stdout, tcp.stderr);
+        if !tcp_text.contains("restarting") {
+            return Err(tcp_text.trim().to_string());
+        }
+        let conn = self.run(&["connect", ip.as_str()], 20).await?;
+        let conn_text = format!("{}{}", conn.stdout, conn.stderr);
+        if conn_text.contains("connected") {
+            Ok(format!("连接成功！手機 IP：{ip}"))
+        } else {
+            Err("连接失败！手机与电脑必须处于同一局域网，请检查网络设置！".to_string())
+        }
+    }
+
+    pub async fn wireless_disable(&self, serial: &str) -> Result<String, String> {
+        let out = self.run(&["-s", serial, "disconnect", serial], 20).await?;
+        let text = format!("{}{}", out.stdout, out.stderr);
+        if text.contains("disconnected") {
+            Ok(format!("已断开 {serial}"))
         } else {
             Err(text.trim().to_string())
         }

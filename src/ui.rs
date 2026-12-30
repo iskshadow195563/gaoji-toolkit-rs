@@ -1,6 +1,8 @@
 use crate::adb::{detect_adb, resolve_adb_setting, PackageFilter};
+use crate::file_dialog::{self, FileFilter};
 use crate::jobs::{job_topic, run_request, ActionKind, Event, Job, Request, RequestTracker, Response};
 use crate::model::{timeout_label, trim_output_tail, Device, DeviceOverview, DisplayState, SystemUiState};
+use crate::original_ops::{self, GOOGLE_PACKAGES};
 use crate::script_gen::{
     self, delay_fragment, input_text_fragment, key_fragment, loop_fragment, pointer_location_command,
     replace_char_range, software_fragment, swipe_fragment, system_fragment, touch_fragment, KeySim,
@@ -12,12 +14,13 @@ use std::path::PathBuf;
 use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant};
 
-const TABS: [(Tab, &str); 10] = [
+const TABS: [(Tab, &str); 11] = [
     (Tab::Overview, "設備概覽"),
     (Tab::Apps, "應用管理"),
     (Tab::Display, "顯示與系統"),
     (Tab::SystemUi, "系統介面"),
     (Tab::Battery, "電池"),
+    (Tab::NoLevel, "無級調節"),
     (Tab::Scripts, "控机脚本"),
     (Tab::Screenshot, "截圖"),
     (Tab::Terminal, "ADB 終端"),
@@ -32,6 +35,7 @@ enum Tab {
     Display,
     SystemUi,
     Battery,
+    NoLevel,
     Scripts,
     Screenshot,
     Terminal,
@@ -49,6 +53,8 @@ struct Settings {
     clear_output: bool,
     start_page: usize,
     ass_help: bool,
+    auto_fill: bool,
+    push_path: String,
 }
 
 impl Default for Settings {
@@ -61,6 +67,8 @@ impl Default for Settings {
             clear_output: false,
             start_page: 0,
             ass_help: false,
+            auto_fill: false,
+            push_path: "/sdcard/".to_string(),
         }
     }
 }
@@ -95,6 +103,13 @@ fn save_settings(settings: &Settings) -> Result<(), String> {
 struct ConfirmRequest {
     message: String,
     job: Job,
+}
+
+#[derive(Clone)]
+struct BatchDialog {
+    title: String,
+    message: String,
+    log_path: Option<String>,
 }
 
 /// Prevents an automatic tab load from retrying forever after a failure.
@@ -210,6 +225,11 @@ pub struct GaojiApp {
     trans_anim_input: f32,
     animator_anim_input: f32,
     timeout_input_ms: Option<u32>,
+    nolevel_font: u32,
+    nolevel_window: u32,
+    nolevel_transition: u32,
+    nolevel_animator: u32,
+    nolevel_lock_secs: String,
     package_busy: bool,
     input_busy: bool,
     packages: Vec<String>,
@@ -218,8 +238,15 @@ pub struct GaojiApp {
     packages_loading: bool,
     packages_loaded: bool,
     selected_pkg: Option<String>,
-    install_path: String,
     apk_dest_dir: String,
+    log_dir: PathBuf,
+    google_checks: [bool; 18],
+    foreground_pkg: String,
+    foreground_activity: String,
+    foreground_loading: bool,
+    foreground_next: Option<Instant>,
+    wireless_busy: bool,
+    batch_dialog: Option<BatchDialog>,
     battery_level_input: u32,
     battery_temp_input: f32,
     battery_stats_active: bool,
@@ -354,7 +381,8 @@ impl GaojiApp {
             .and_then(|p| p.parent().map(|p| p.to_path_buf()))
             .unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
         let screenshot_dest = exe_dir.join("screenshots").join("screenshot.png").display().to_string();
-        let apk_dest_dir = exe_dir.join("exports").display().to_string();
+        let apk_dest_dir = exe_dir.join("ApkExt").display().to_string();
+        let log_dir = exe_dir.join("Log");
         let script_dir = script_gen::default_script_dir();
         let mut startup_script_error = script_gen::ensure_script_dir(&script_dir).err();
         let script_files = match script_gen::list_scripts(&script_dir) {
@@ -407,6 +435,11 @@ impl GaojiApp {
             trans_anim_input: 1.0,
             animator_anim_input: 1.0,
             timeout_input_ms: None,
+            nolevel_font: 75,
+            nolevel_window: 100,
+            nolevel_transition: 100,
+            nolevel_animator: 75,
+            nolevel_lock_secs: String::new(),
             package_busy: false,
             input_busy: false,
             packages: Vec::new(),
@@ -415,8 +448,15 @@ impl GaojiApp {
             packages_loading: false,
             packages_loaded: false,
             selected_pkg: None,
-            install_path: String::new(),
             apk_dest_dir,
+            log_dir,
+            google_checks: [false; 18],
+            foreground_pkg: "获取中...".to_string(),
+            foreground_activity: "获取中...".to_string(),
+            foreground_loading: false,
+            foreground_next: None,
+            wireless_busy: false,
+            batch_dialog: None,
             battery_level_input: 80,
             battery_temp_input: 30.0,
             battery_stats_active: false,
@@ -493,7 +533,13 @@ impl GaojiApp {
         let (package_op, other_op) = match &job {
             Job::Shell { kind: ActionKind::Package, .. }
             | Job::ExtractApk { .. }
-            | Job::Install { .. } => (true, false),
+            | Job::Install { .. }
+            | Job::InstallBatch { .. }
+            | Job::PushBatch { .. }
+            | Job::GoogleBatch { .. }
+            | Job::PackageInfo { .. }
+            | Job::UninstallLockQuery { .. }
+            | Job::UninstallLockSet { .. } => (true, false),
             Job::Shell { kind: ActionKind::Other, .. } => (false, true),
             _ => (false, false),
         };
@@ -638,6 +684,11 @@ impl GaojiApp {
         self.input_busy = false;
         self.terminal_busy = false;
         self.terminal_output.clear();
+        self.foreground_pkg = "获取中...".to_string();
+        self.foreground_activity = "获取中...".to_string();
+        self.foreground_loading = false;
+        self.foreground_next = None;
+        self.wireless_busy = false;
         self.confirm = None;
     }
 
@@ -680,12 +731,44 @@ impl GaojiApp {
         ctx.request_repaint_after(Duration::from_millis(200));
     }
 
+    fn tick_foreground(&mut self, ctx: &egui::Context) {
+        if self.tab != Tab::Apps || !self.can_operate() {
+            if self.tab != Tab::Apps {
+                self.foreground_next = None;
+            }
+            return;
+        }
+        let now = Instant::now();
+        if self.foreground_next.is_none() {
+            self.foreground_next = Some(now);
+        }
+        let due = self
+            .foreground_next
+            .map(|t| now >= t)
+            .unwrap_or(false);
+        if due && !self.foreground_loading {
+            self.foreground_next = Some(now + Duration::from_secs(1));
+            if let (Some(adb), Some(serial)) =
+                (self.adb_resolved.clone(), self.selected_serial.clone())
+            {
+                self.foreground_loading = true;
+                self.submit(Job::Foreground { adb, serial });
+            }
+        }
+        if let Some(next) = self.foreground_next {
+            let wait = next
+                .saturating_duration_since(Instant::now())
+                .max(Duration::from_millis(50));
+            ctx.request_repaint_after(wait);
+        }
+    }
+
     fn maybe_load_tab(&mut self) {
         if !self.can_operate() {
             return;
         }
         match self.tab {
-            Tab::Display => {
+            Tab::Display | Tab::NoLevel => {
                 if auto_load_needed(self.display.is_some(), self.display_loading, &self.display_retry) {
                     self.load_display();
                 }
@@ -803,6 +886,14 @@ impl GaojiApp {
                             self.trans_anim_input = state.transition_scale;
                             self.animator_anim_input = state.animator_scale;
                             self.timeout_input_ms = state.screen_timeout_ms;
+                            self.nolevel_font = (state.font_scale / 0.04).round().clamp(0.0, 100.0) as u32;
+                            self.nolevel_window = (state.window_scale / 0.04).round().clamp(0.0, 100.0) as u32;
+                            self.nolevel_transition = (state.transition_scale / 0.04).round().clamp(0.0, 100.0) as u32;
+                            self.nolevel_animator = (state.animator_scale / 0.04).round().clamp(0.0, 100.0) as u32;
+                            self.nolevel_lock_secs = state
+                                .screen_timeout_ms
+                                .map(original_ops::format_timeout_seconds)
+                                .unwrap_or_default();
                             self.display = Some(state);
                         }
                         Err(e) => {
@@ -898,6 +989,14 @@ impl GaojiApp {
                         ActionKind::Package => {
                             self.package_busy = false;
                             self.set_status(format!("{label}：{msg}"));
+                            if let Some((op, pkg)) = original_ops::history_op_for_label(&label) {
+                                let ts = crate::local_time::history_timestamp();
+                                if let Err(e) =
+                                    original_ops::append_history(&self.log_dir, &ts, op, &pkg)
+                                {
+                                    self.set_error(e);
+                                }
+                            }
                             self.load_packages();
                             self.load_overview();
                         }
@@ -917,6 +1016,11 @@ impl GaojiApp {
                         ActionKind::SystemUi => {
                             self.set_status(format!("{label}：{msg}"));
                             self.load_sysui();
+                        }
+                        ActionKind::NoLevel => {
+                            self.set_status(label);
+                            self.load_display();
+                            self.load_overview();
                         }
                     }
                 }
@@ -953,6 +1057,195 @@ impl GaojiApp {
                         self.load_overview();
                     }
                     Err(e) => self.set_error(format!("安裝失敗：{e}")),
+                }
+            }
+            Event::InstallBatch { serial, result } => {
+                if self.selected_serial.as_deref() != Some(serial.as_str()) {
+                    return;
+                }
+                self.package_busy = false;
+                match result {
+                    Ok(summary) => {
+                        let failed = summary.total.saturating_sub(summary.success);
+                        self.batch_dialog = Some(BatchDialog {
+                            title: format!("本次安装 {} 个软件", summary.total),
+                            message: format!(
+                                "成功 {} 个，失败 {} 个",
+                                summary.success, failed
+                            ),
+                            log_path: if failed > 0 {
+                                Some(self.log_file_path())
+                            } else {
+                                None
+                            },
+                        });
+                        self.set_status(format!(
+                            "安装完成：成功 {} / {}",
+                            summary.success, summary.total
+                        ));
+                        self.load_packages();
+                        self.load_overview();
+                    }
+                    Err(e) => self.set_error(format!("安装失败：{e}")),
+                }
+            }
+            Event::PushBatch { serial, result } => {
+                if self.selected_serial.as_deref() != Some(serial.as_str()) {
+                    return;
+                }
+                self.package_busy = false;
+                match result {
+                    Ok(summary) => {
+                        let failed = summary.total.saturating_sub(summary.success);
+                        self.batch_dialog = Some(BatchDialog {
+                            title: format!("本次发送 {} 个文件", summary.total),
+                            message: format!(
+                                "成功 {} 个，失败 {} 个",
+                                summary.success, failed
+                            ),
+                            log_path: if failed > 0 {
+                                Some(self.log_file_path())
+                            } else {
+                                None
+                            },
+                        });
+                        self.set_status(format!(
+                            "发送完成：成功 {} / {}",
+                            summary.success, summary.total
+                        ));
+                    }
+                    Err(e) => self.set_error(format!("发送失败：{e}")),
+                }
+            }
+            Event::GoogleBatch {
+                serial,
+                enable,
+                result,
+            } => {
+                if self.selected_serial.as_deref() != Some(serial.as_str()) {
+                    return;
+                }
+                self.package_busy = false;
+                match result {
+                    Ok(_) => {
+                        self.set_status(if enable {
+                            "已启用所选项"
+                        } else {
+                            "已禁用所选项"
+                        });
+                        self.load_packages();
+                    }
+                    Err(e) => self.set_error(format!("Google 套件操作失败：{e}")),
+                }
+            }
+            Event::Foreground { serial, result } => {
+                if self.selected_serial.as_deref() != Some(serial.as_str()) {
+                    return;
+                }
+                self.foreground_loading = false;
+                match result {
+                    Ok((pkg, activity)) => {
+                        if pkg != "获取中..." {
+                            self.foreground_pkg = pkg.clone();
+                            self.foreground_activity = activity;
+                            if self.settings.auto_fill && !pkg.is_empty() {
+                                self.selected_pkg = Some(pkg);
+                            }
+                        } else {
+                            self.foreground_pkg = pkg;
+                            self.foreground_activity = activity;
+                        }
+                    }
+                    Err(_) => {
+                        self.foreground_pkg = "获取中...".to_string();
+                        self.foreground_activity = "获取中...".to_string();
+                    }
+                }
+                if self.tab == Tab::Apps {
+                    self.foreground_next = Some(Instant::now() + Duration::from_secs(1));
+                }
+            }
+            Event::Wireless {
+                serial,
+                connect: _,
+                result,
+            } => {
+                if self.selected_serial.as_deref() != Some(serial.as_str()) {
+                    self.wireless_busy = false;
+                    return;
+                }
+                self.wireless_busy = false;
+                match result {
+                    Ok(msg) => {
+                        self.set_status(msg);
+                        self.refresh_devices();
+                    }
+                    Err(e) => self.set_error(format!("网络调试失败：{e}")),
+                }
+            }
+            Event::PackageInfo {
+                serial,
+                pkg,
+                result,
+            } => {
+                if self.selected_serial.as_deref() != Some(serial.as_str()) {
+                    return;
+                }
+                self.package_busy = false;
+                match result {
+                    Ok(info) => {
+                        self.batch_dialog = Some(BatchDialog {
+                            title: "软件信息".to_string(),
+                            message: info,
+                            log_path: None,
+                        });
+                        self.set_status(format!("已讀取 {pkg} 資訊"));
+                    }
+                    Err(e) => self.set_error(format!("获取 {pkg} 信息失败：{e}")),
+                }
+            }
+            Event::UninstallLockQuery {
+                serial,
+                pkg,
+                result,
+            } => {
+                if self.selected_serial.as_deref() != Some(serial.as_str()) {
+                    return;
+                }
+                self.package_busy = false;
+                match result {
+                    Ok(info) => {
+                        let message = if info.locked {
+                            format!("{pkg} 已被禁止卸载，是否允许？")
+                        } else {
+                            format!("{pkg} 当前可卸载，是否禁止卸载？")
+                        };
+                        if let (Some(adb), Some(serial)) =
+                            (self.adb_resolved.clone(), self.selected_serial.clone())
+                        {
+                            self.confirm = Some(ConfirmRequest {
+                                message: format!("状态 / {message}"),
+                                job: Job::UninstallLockSet {
+                                    adb,
+                                    serial,
+                                    pkg,
+                                    num: info.num,
+                                    allow: info.locked,
+                                },
+                            });
+                        }
+                    }
+                    Err(e) => self.set_error(format!("卸载锁设置失败：{e}")),
+                }
+            }
+            Event::UninstallLockSet { serial, result } => {
+                if self.selected_serial.as_deref() != Some(serial.as_str()) {
+                    return;
+                }
+                self.package_busy = false;
+                match result {
+                    Ok(msg) => self.set_status(msg),
+                    Err(e) => self.set_error(format!("卸载锁设置失败：{e}")),
                 }
             }
             Event::ExtractApk { serial, pkg, dest, result } => {
@@ -1085,12 +1378,19 @@ impl GaojiApp {
         if new_tab != self.tab {
             self.tab = new_tab;
             match new_tab {
-                Tab::Display => self.display_retry.on_enter_tab(),
+                Tab::Display | Tab::NoLevel => self.display_retry.on_enter_tab(),
                 Tab::SystemUi => self.sysui_retry.on_enter_tab(),
-                Tab::Apps => self.packages_retry.on_enter_tab(),
+                Tab::Apps => {
+                    self.packages_retry.on_enter_tab();
+                    self.foreground_next = Some(Instant::now());
+                    self.foreground_loading = false;
+                }
                 Tab::Battery => self.overview_retry.on_enter_tab(),
                 Tab::Scripts => self.enter_scripts_tab(ctx),
                 _ => {}
+            }
+            if new_tab != Tab::Apps {
+                self.foreground_next = None;
             }
             self.maybe_load_tab();
         }
@@ -1103,6 +1403,7 @@ impl GaojiApp {
             Tab::Display => self.ui_display(ui),
             Tab::SystemUi => self.ui_systemui(ui),
             Tab::Battery => self.ui_battery(ui),
+            Tab::NoLevel => self.ui_nolevel(ui),
             Tab::Scripts => self.ui_scripts(ui),
             Tab::Screenshot => self.ui_screenshot(ui),
             Tab::Terminal => self.ui_terminal(ui),
@@ -1193,6 +1494,7 @@ impl GaojiApp {
         let mut refresh = false;
         let mut load_cpu = false;
         let mut core_click: Option<u32> = None;
+        let mut wireless_action: Option<bool> = None;
         ui.horizontal(|ui| {
             ui.heading("設備概覽");
             if ui.button("重新整理").clicked() {
@@ -1307,6 +1609,9 @@ impl GaojiApp {
             if ui.add_enabled(can, egui::Button::new("重啟到 Bootloader")).clicked() {
                 self.ask_reboot("確定要重啟到 Bootloader 嗎？", "bootloader");
             }
+            if ui.add_enabled(can, egui::Button::new("重啟到 Fastbootd")).clicked() {
+                self.ask_reboot("確定要進入 Fastbootd 模式嗎？此功能僅對動態分區機型生效。", "fastboot");
+            }
             if ui.add_enabled(can, egui::Button::new("重啟到 Recovery")).clicked() {
                 self.ask_reboot("確定要重啟到 Recovery 嗎？", "recovery");
             }
@@ -1316,7 +1621,31 @@ impl GaojiApp {
             if ui.add_enabled(can, egui::Button::new("關機")).clicked() {
                 self.ask_reboot("確定要關機嗎？", "-p");
             }
+            let wireless = self
+                .selected_serial
+                .as_deref()
+                .map(|s| s.contains(':') || s.contains("tcp"))
+                .unwrap_or(false);
+            let label = if wireless { "断开" } else { "网络调试" };
+            if ui
+                .add_enabled(can && !self.wireless_busy, egui::Button::new(label))
+                .clicked()
+            {
+                wireless_action = Some(!wireless);
+            }
         });
+        if let Some(connect) = wireless_action {
+            if let (Some(adb), Some(serial)) =
+                (self.adb_resolved.clone(), self.selected_serial.clone())
+            {
+                self.wireless_busy = true;
+                self.submit(Job::Wireless {
+                    adb,
+                    serial,
+                    connect,
+                });
+            }
+        }
     }
 
     fn ask_reboot(&mut self, message: &str, mode: &str) {
@@ -1334,19 +1663,65 @@ impl GaojiApp {
     }
 
     fn ui_apps(&mut self, ui: &mut egui::Ui) {
+        egui::ScrollArea::vertical()
+            .id_salt("apps_scroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                self.ui_apps_inner(ui);
+            });
+    }
+
+    fn ui_apps_inner(&mut self, ui: &mut egui::Ui) {
         let serial_opt = self.selected_serial.clone();
         let adb_opt = self.adb_resolved.clone();
         let mut reload = false;
         let mut action: Option<Job> = None;
         let mut confirm_req: Option<ConfirmRequest> = None;
         let mut install_clicked = false;
+        let mut push_clicked = false;
+        let mut google_enable = false;
+        let mut google_disable = false;
 
         ui.heading("應用管理");
         if !self.can_operate() || serial_opt.is_none() || adb_opt.is_none() {
             ui.label("請先連接在線裝置，或到「設定」確認 adb 路徑有效。");
             return;
         }
-        let locked = self.package_busy || self.packages_loading || self.confirm.is_some();
+        let locked = self.package_busy
+            || self.packages_loading
+            || self.confirm.is_some()
+            || self.batch_dialog.is_some();
+        let mut history_clicked = false;
+        ui.horizontal(|ui| {
+            let mut auto_fill = self.settings.auto_fill;
+            if ui.checkbox(&mut auto_fill, "自动填充").changed() {
+                self.settings.auto_fill = auto_fill;
+                let _ = save_settings(&self.settings);
+                if auto_fill {
+                    if self.foreground_pkg != "获取中..." {
+                        self.selected_pkg = Some(self.foreground_pkg.clone());
+                    }
+                } else {
+                    self.selected_pkg = None;
+                }
+            }
+            ui.label(format!("前台包名：{}", self.foreground_pkg));
+            ui.label(format!("Activity：{}", self.foreground_activity));
+            if self.foreground_loading {
+                ui.spinner();
+            }
+            if ui.button("操作记录").clicked() {
+                history_clicked = true;
+            }
+        });
+        if history_clicked {
+            let history = self.log_dir.join("history.txt");
+            if history.exists() {
+                let _ = script_gen::open_url(&history.display().to_string());
+            } else {
+                self.set_status("没有任何操作记录！");
+            }
+        }
         if self.package_busy {
             ui.horizontal(|ui| {
                 ui.spinner();
@@ -1468,7 +1843,7 @@ impl GaojiApp {
                                 job: Job::Shell {
                                     adb: adb.clone(),
                                     serial: s.clone(),
-                                    cmd: format!("pm disable-user --user 0 {pkg}"),
+                                    cmd: format!("pm disable-user {pkg}"),
                                     kind: ActionKind::Package,
                                     label: format!("停用 {pkg}"),
                                 },
@@ -1510,6 +1885,21 @@ impl GaojiApp {
                                 },
                             });
                         }
+                        if ui
+                            .add_enabled(!locked, egui::Button::new("保留数据卸载"))
+                            .clicked()
+                        {
+                            confirm_req = Some(ConfirmRequest {
+                                message: format!("保留数据卸载 {pkg} ?"),
+                                job: Job::Shell {
+                                    adb: adb.clone(),
+                                    serial: s.clone(),
+                                    cmd: format!("pm uninstall -k {pkg}"),
+                                    kind: ActionKind::Package,
+                                    label: format!("保留資料卸載 {pkg}"),
+                                },
+                            });
+                        }
                         if ui.add_enabled(!locked, egui::Button::new("提取 APK")).clicked() {
                             action = Some(Job::ExtractApk {
                                 adb,
@@ -1517,6 +1907,28 @@ impl GaojiApp {
                                 pkg: pkg.clone(),
                                 dest_dir: self.apk_dest_dir.clone(),
                             });
+                        }
+                        if let (Some(adb), Some(s)) = (adb_opt.clone(), serial_opt.clone()) {
+                            if ui
+                                .add_enabled(!locked, egui::Button::new("软件信息"))
+                                .clicked()
+                            {
+                                action = Some(Job::PackageInfo {
+                                    adb: adb.clone(),
+                                    serial: s.clone(),
+                                    pkg: pkg.clone(),
+                                });
+                            }
+                            if ui
+                                .add_enabled(!locked, egui::Button::new("卸载锁设置"))
+                                .clicked()
+                            {
+                                action = Some(Job::UninstallLockQuery {
+                                    adb,
+                                    serial: s,
+                                    pkg: pkg.clone(),
+                                });
+                            }
                         }
                     }
                 } else {
@@ -1530,26 +1942,143 @@ impl GaojiApp {
 
         ui.add_space(10.0);
         ui.separator();
-        ui.label(RichText::new("安裝 APK").strong());
-        let install_ready = adb_opt.is_some() && serial_opt.is_some() && !self.install_path.trim().is_empty() && !locked;
+        ui.label(RichText::new("Google套件管理").strong());
         ui.horizontal(|ui| {
-            ui.add(
-                egui::TextEdit::singleline(&mut self.install_path)
-                    .hint_text("APK 完整路徑，例如 D:\\apk\\app.apk")
-                    .desired_width(560.0),
-            );
-            if ui.add_enabled(install_ready, egui::Button::new("安裝")).clicked() {
-                install_clicked = true;
+            let mut checks = self.google_checks;
+            let mut all = checks.iter().all(|v| *v);
+            if ui.checkbox(&mut all, "全选").changed() {
+                checks = [all; 18];
+            }
+            if ui
+                .add_enabled(!locked, egui::Button::new("启用所选"))
+                .clicked()
+            {
+                google_enable = true;
+            }
+            if ui
+                .add_enabled(!locked, egui::Button::new("禁用所选"))
+                .clicked()
+            {
+                google_disable = true;
+            }
+            if checks != self.google_checks {
+                self.google_checks = checks;
             }
         });
-        if install_clicked {
+        ui.add_space(4.0);
+        egui::Grid::new("google_packages_grid")
+            .num_columns(6)
+            .spacing([18.0, 4.0])
+            .show(ui, |ui| {
+                for (i, pkg) in GOOGLE_PACKAGES.iter().enumerate() {
+                    ui.checkbox(&mut self.google_checks[i], pkg.label)
+                        .on_hover_text(pkg.package);
+                    if (i + 1) % 6 == 0 {
+                        ui.end_row();
+                    }
+                }
+            });
+        if google_enable || google_disable {
+            let packages: Vec<String> = GOOGLE_PACKAGES
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| self.google_checks[*i])
+                .map(|(_, pkg)| pkg.package.to_string())
+                .collect();
             if let (Some(adb), Some(s)) = (adb_opt.clone(), serial_opt.clone()) {
-                self.submit(Job::Install {
+                self.submit(Job::GoogleBatch {
                     adb,
                     serial: s,
-                    path: self.install_path.trim().to_string(),
-                    downgrade: self.settings.allow_downgrade,
+                    packages,
+                    enable: google_enable,
                 });
+            }
+        }
+
+        ui.add_space(10.0);
+        ui.separator();
+        ui.label(RichText::new("安装APK/推送文件").strong());
+        let file_ready = adb_opt.is_some() && serial_opt.is_some() && !locked;
+        ui.horizontal(|ui| {
+            if ui
+                .add_enabled(file_ready, egui::Button::new("安装软件"))
+                .clicked()
+            {
+                install_clicked = true;
+            }
+            if ui
+                .add_enabled(file_ready, egui::Button::new("发送文件"))
+                .clicked()
+            {
+                push_clicked = true;
+            }
+            ui.label(format!("推送目录：{}", self.settings.push_path));
+            ui.label(format!(
+                "允许降级安装：{}",
+                if self.settings.allow_downgrade { "开" } else { "关" }
+            ));
+        });
+        if install_clicked {
+            match file_dialog::pick_files(
+                "选择APK",
+                FileFilter {
+                    label: "Android安装包",
+                    pattern: "*.apk",
+                },
+                true,
+            ) {
+                Ok(paths) if !paths.is_empty() => {
+                    if let (Some(adb), Some(s)) = (adb_opt.clone(), serial_opt.clone()) {
+                        let paths: Vec<String> = paths
+                            .into_iter()
+                            .map(|p| p.to_string_lossy().into_owned())
+                            .collect();
+                        let bypass_low_sdk = self
+                            .overview
+                            .as_ref()
+                            .and_then(|o| o.sdk.parse::<u32>().ok())
+                            .map(|sdk| sdk > 33)
+                            .unwrap_or(false);
+                        self.submit(Job::InstallBatch {
+                            adb,
+                            serial: s,
+                            paths,
+                            downgrade: self.settings.allow_downgrade,
+                            bypass_low_sdk,
+                            log_path: self.log_file_path(),
+                        });
+                    }
+                }
+                Ok(_) => {}
+                Err(e) => self.set_error(e),
+            }
+        }
+        if push_clicked {
+            match file_dialog::pick_files(
+                "选择文件",
+                FileFilter {
+                    label: "所有文件",
+                    pattern: "*.*",
+                },
+                true,
+            ) {
+                Ok(paths) if !paths.is_empty() => {
+                    if let (Some(adb), Some(s)) = (adb_opt.clone(), serial_opt.clone()) {
+                        let paths: Vec<String> = paths
+                            .into_iter()
+                            .map(|p| p.to_string_lossy().into_owned())
+                            .collect();
+                        self.submit(Job::PushBatch {
+                            adb,
+                            serial: s,
+                            paths,
+                            remote_dir: self.settings.push_path.clone(),
+                            log_path: self.log_file_path(),
+                        });
+                    }
+                }
+                Ok(_) => {}
+                Err(e) => self.set_error(e),
             }
         }
         if let Some(j) = action {
@@ -2115,6 +2644,10 @@ impl GaojiApp {
         self.selected_serial.clone().unwrap_or_default()
     }
 
+    fn log_file_path(&self) -> String {
+        self.log_dir.join("file.txt").display().to_string()
+    }
+
     fn submit_pointer_location(&mut self, enable: bool) {
         if let (Some(adb), Some(serial)) = (self.adb_resolved.clone(), self.selected_serial.clone()) {
             let label = if enable {
@@ -2129,6 +2662,224 @@ impl GaojiApp {
                 kind: ActionKind::Other,
                 label: label.to_string(),
             });
+        }
+    }
+
+    fn ui_nolevel(&mut self, ui: &mut egui::Ui) {
+        let can = self.can_operate();
+        let mut reload = false;
+        let mut apply_job: Option<Job> = None;
+        let mut confirm_req: Option<ConfirmRequest> = None;
+        ui.horizontal(|ui| {
+            ui.heading("无级调节");
+            if ui.button("重新读取").clicked() {
+                reload = true;
+            }
+            if self.display_loading {
+                ui.spinner();
+            }
+        });
+        if reload {
+            self.load_display();
+        }
+        if !can {
+            ui.label("請先連接在線裝置，或到「設定」確認 adb 路徑有效。");
+            return;
+        }
+        let Some(state) = self.display.clone() else {
+            ui.label("尚未成功讀取調節設定；請按「重新读取」。");
+            return;
+        };
+        let pointer_down = ui.input(|i| i.pointer.primary_down());
+
+        egui::Frame::group(ui.style()).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(RichText::new("锁屏时间").strong());
+            let now = state
+                .screen_timeout_ms
+                .map(original_ops::format_timeout_seconds)
+                .unwrap_or_else(|| "未知".to_string());
+            ui.label(format!("当前锁屏时间：{now} s"));
+            ui.horizontal(|ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.nolevel_lock_secs)
+                        .hint_text("自动锁屏时间(s)")
+                        .desired_width(180.0),
+                );
+                if ui.button("修改").clicked() {
+                    let text = self.nolevel_lock_secs.trim().to_string();
+                    match text.parse::<f64>() {
+                        Ok(secs) if secs.is_finite() && secs >= 0.0 => {
+                            let ms = (secs * 1000.0).round() as u64;
+                            if let (Some(adb), Some(serial)) =
+                                (self.adb_resolved.clone(), self.selected_serial.clone())
+                            {
+                                confirm_req = Some(ConfirmRequest {
+                                    message: format!("修改自动锁屏时间为 {text}s ?"),
+                                    job: Job::Shell {
+                                        adb,
+                                        serial,
+                                        cmd: format!("settings put system screen_off_timeout {ms}"),
+                                        kind: ActionKind::NoLevel,
+                                        label: format!("已修改自动锁屏时间为 {text}s"),
+                                    },
+                                });
+                            }
+                        }
+                        _ => self.set_error("锁屏时间必须是数字"),
+                    }
+                }
+            });
+        });
+
+        ui.add_space(8.0);
+        egui::Frame::group(ui.style()).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(RichText::new("动画速度").strong());
+            ui.label(RichText::new("0      1x      2x      3x      4x").small().weak());
+
+            let mut win = self.nolevel_window;
+            let resp = ui.add(
+                egui::Slider::new(&mut win, 0..=100)
+                    .text("窗口")
+                    .step_by(1.0),
+            );
+            if resp.changed() {
+                self.nolevel_window = win;
+            }
+            let current_win = (state.window_scale / 0.04).round().clamp(0.0, 100.0) as u32;
+            ui.label(format!(
+                "窗口：{}x    设定：{}x",
+                original_ops::format_slider_scale(current_win),
+                original_ops::format_slider_scale(win)
+            ));
+            if resp.drag_stopped() || (resp.changed() && !pointer_down) {
+                self.nolevel_window = win;
+                let value = original_ops::format_slider_scale(win);
+                if let (Some(adb), Some(serial)) =
+                    (self.adb_resolved.clone(), self.selected_serial.clone())
+                {
+                    apply_job = Some(Job::Shell {
+                        adb,
+                        serial,
+                        cmd: format!("settings put global window_animation_scale {value}"),
+                        kind: ActionKind::NoLevel,
+                        label: format!("窗口动画倍数：{value}x"),
+                    });
+                }
+            }
+
+            let mut trans = self.nolevel_transition;
+            let resp = ui.add(
+                egui::Slider::new(&mut trans, 0..=100)
+                    .text("过渡")
+                    .step_by(1.0),
+            );
+            if resp.changed() {
+                self.nolevel_transition = trans;
+            }
+            let current_trans = (state.transition_scale / 0.04).round().clamp(0.0, 100.0) as u32;
+            ui.label(format!(
+                "过渡：{}x    设定：{}x",
+                original_ops::format_slider_scale(current_trans),
+                original_ops::format_slider_scale(trans)
+            ));
+            if resp.drag_stopped() || (resp.changed() && !pointer_down) {
+                self.nolevel_transition = trans;
+                let value = original_ops::format_slider_scale(trans);
+                if let (Some(adb), Some(serial)) =
+                    (self.adb_resolved.clone(), self.selected_serial.clone())
+                {
+                    apply_job = Some(Job::Shell {
+                        adb,
+                        serial,
+                        cmd: format!("settings put global transition_animation_scale {value}"),
+                        kind: ActionKind::NoLevel,
+                        label: format!("过渡动画倍数：{value}x"),
+                    });
+                }
+            }
+
+            let mut anim = self.nolevel_animator;
+            let resp = ui.add(
+                egui::Slider::new(&mut anim, 0..=100)
+                    .text("程序")
+                    .step_by(1.0),
+            );
+            if resp.changed() {
+                self.nolevel_animator = anim;
+            }
+            let current_anim = (state.animator_scale / 0.04).round().clamp(0.0, 100.0) as u32;
+            ui.label(format!(
+                "程序：{}x    设定：{}x",
+                original_ops::format_slider_scale(current_anim),
+                original_ops::format_slider_scale(anim)
+            ));
+            if resp.drag_stopped() || (resp.changed() && !pointer_down) {
+                self.nolevel_animator = anim;
+                let value = original_ops::format_slider_scale(anim);
+                if let (Some(adb), Some(serial)) =
+                    (self.adb_resolved.clone(), self.selected_serial.clone())
+                {
+                    apply_job = Some(Job::Shell {
+                        adb,
+                        serial,
+                        cmd: format!("settings put global animator_duration_scale {value}"),
+                        kind: ActionKind::NoLevel,
+                        label: format!("程序动画倍数：{value}x"),
+                    });
+                }
+            }
+            ui.label(
+                RichText::new(
+                    "原版 Window 动画滑桿因事件重载为空而不生效；本版已修正为与过渡／程序滑桿相同的即时套用。",
+                )
+                .small()
+                .weak(),
+            );
+        });
+
+        ui.add_space(8.0);
+        egui::Frame::group(ui.style()).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(RichText::new("字体大小倍数").strong());
+            let current_font = (state.font_scale / 0.04).round().clamp(0.0, 100.0) as u32;
+            ui.label(format!(
+                "当前倍数：{}x",
+                original_ops::format_slider_scale(current_font)
+            ));
+            let mut font = self.nolevel_font;
+            let resp = ui.add(
+                egui::Slider::new(&mut font, 0..=100)
+                    .text("缩放")
+                    .step_by(1.0),
+            );
+            if resp.changed() {
+                self.nolevel_font = font;
+            }
+            let value = original_ops::format_slider_scale(font);
+            ui.label(format!("设定倍数：{value}x"));
+            if resp.drag_stopped() || (resp.changed() && !pointer_down) {
+                self.nolevel_font = font;
+                if let (Some(adb), Some(serial)) =
+                    (self.adb_resolved.clone(), self.selected_serial.clone())
+                {
+                    apply_job = Some(Job::Shell {
+                        adb,
+                        serial,
+                        cmd: format!("settings put system font_scale {value}"),
+                        kind: ActionKind::NoLevel,
+                        label: format!("设定倍数：{value}x"),
+                    });
+                }
+            }
+        });
+
+        if let Some(job) = apply_job {
+            self.submit(job);
+        }
+        if let Some(c) = confirm_req {
+            self.confirm = Some(c);
         }
     }
 
@@ -2280,6 +3031,40 @@ impl GaojiApp {
         self.window_software_control(ctx);
         self.window_system_control(ctx);
         self.window_touch_control(ctx);
+    }
+
+    fn batch_dialog_window(&mut self, ctx: &egui::Context) {
+        let Some(dialog) = self.batch_dialog.clone() else {
+            return;
+        };
+        let mut open = true;
+        let mut close = false;
+        let mut open_log = false;
+        egui::Window::new(&dialog.title)
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .default_width(360.0)
+            .show(ctx, |ui| {
+                ui.label(&dialog.message);
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    if dialog.log_path.is_some() && ui.button("查看日志").clicked() {
+                        open_log = true;
+                    }
+                    if ui.button("确定").clicked() {
+                        close = true;
+                    }
+                });
+            });
+        if open_log {
+            if let Some(path) = &dialog.log_path {
+                let _ = script_gen::open_url(path);
+            }
+        }
+        if close || !open {
+            self.batch_dialog = None;
+        }
     }
 
     fn window_ass_help(&mut self, ctx: &egui::Context) {
@@ -2912,10 +3697,25 @@ impl GaojiApp {
             let _ = save_settings(&self.settings);
         }
         let mut allow_dg = self.settings.allow_downgrade;
-        if ui.checkbox(&mut allow_dg, "允許降級安裝（adb install -r -d）").changed() {
+        if ui.checkbox(&mut allow_dg, "允許降級安裝（adb install -r -d；關閉時不加 -r）").changed() {
             self.settings.allow_downgrade = allow_dg;
             let _ = save_settings(&self.settings);
         }
+        ui.horizontal(|ui| {
+            ui.label("推送目錄");
+            let mut push = self.settings.push_path.clone();
+            if ui
+                .add(
+                    egui::TextEdit::singleline(&mut push)
+                        .hint_text("/sdcard/")
+                        .desired_width(360.0),
+                )
+                .changed()
+            {
+                self.settings.push_path = push;
+                let _ = save_settings(&self.settings);
+            }
+        });
         let mut clear_in = self.settings.clear_input;
         if ui.checkbox(&mut clear_in, "ADB 終端執行後清空輸入").changed() {
             self.settings.clear_input = clear_in;
@@ -2973,14 +3773,14 @@ impl GaojiApp {
         ui.label(RichText::new("功能").strong());
         ui.label("• 裝置資訊概覽與多裝置切換");
         ui.label("• CPU 各核心目前頻率（按需讀取）與可用頻率表（點擊核心）");
-        ui.label("• 應用程式管理：搜尋、啟動、強制停止、啟用／停用、清除資料、卸載、提取 APK、安裝 APK");
+        ui.label("• 應用程式管理：Google 18 套件批次、前景套件自動填充、保留資料卸載、軟體資訊、卸載鎖、多選安裝／推送、操作記錄");
         ui.label("• 顯示設定：解析度、密度、字體縮放、動畫縮放、螢幕逾時");
+        ui.label("• 無級調節：字體與動畫 0.04 步進滑桿、鎖屏秒數");
         ui.label("• 電池資訊與模擬設定（可還原）");
         ui.label("• 截圖（exec-out screencap -p）與預覽");
-        ui.label("• ADB shell 終端");
-        ui.label("• 控機腳本：多行 shell 指令依序執行、可設定間隔");
-        ui.label("• 按鍵與觸控模擬：首頁／返回／電源／音量鍵、tap／swipe");
-        ui.label("• 快速重啟：系統／Bootloader／Recovery／EDL／關機");
+        ui.label("• ADB 終端：可執行完整 adb 主機命令與 shell 指令");
+        ui.label("• 控機腳本：Script\\*.bat 編輯、原版片段生成器與 cmd.exe 執行");
+        ui.label("• 快速重啟：系統／Bootloader／Fastbootd／Recovery／EDL／關機、無線 ADB");
     }
 }
 
@@ -3024,11 +3824,13 @@ impl eframe::App for GaojiApp {
             self.handle_response(ctx, resp);
         }
         self.tick_battery_stats(ctx);
+        self.tick_foreground(ctx);
         self.maybe_load_tab();
         self.top_panel(ctx);
         self.nav_panel(ctx);
         self.central_panel(ctx);
         self.script_helper_windows(ctx);
+        self.batch_dialog_window(ctx);
         self.status_panel(ctx);
         self.confirm_dialog(ctx);
         if self.pending > 0 {

@@ -1,8 +1,22 @@
 use crate::adb::{AdbClient, PackageFilter};
 use crate::model::{BatterySample, Device, DeviceOverview, DisplayState, SystemUiState};
 use std::collections::HashMap;
+use std::io::Write;
 use std::path::Path;
 use std::time::Duration;
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct BatchSummary {
+    pub total: usize,
+    pub success: usize,
+    pub log: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UninstallLockInfo {
+    pub num: u32,
+    pub locked: bool,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ActionKind {
@@ -12,6 +26,7 @@ pub enum ActionKind {
     Terminal,
     Other,
     SystemUi,
+    NoLevel,
 }
 
 #[derive(Clone, Debug)]
@@ -62,6 +77,54 @@ pub enum Job {
         serial: String,
         path: String,
         downgrade: bool,
+        bypass_low_sdk: bool,
+    },
+    InstallBatch {
+        adb: String,
+        serial: String,
+        paths: Vec<String>,
+        downgrade: bool,
+        bypass_low_sdk: bool,
+        log_path: String,
+    },
+    PushBatch {
+        adb: String,
+        serial: String,
+        paths: Vec<String>,
+        remote_dir: String,
+        log_path: String,
+    },
+    GoogleBatch {
+        adb: String,
+        serial: String,
+        packages: Vec<String>,
+        enable: bool,
+    },
+    PackageInfo {
+        adb: String,
+        serial: String,
+        pkg: String,
+    },
+    UninstallLockQuery {
+        adb: String,
+        serial: String,
+        pkg: String,
+    },
+    UninstallLockSet {
+        adb: String,
+        serial: String,
+        pkg: String,
+        num: u32,
+        allow: bool,
+    },
+    Foreground {
+        adb: String,
+        serial: String,
+    },
+    Wireless {
+        adb: String,
+        serial: String,
+        connect: bool,
     },
     AdbCommand {
         adb: String,
@@ -136,6 +199,42 @@ pub enum Event {
         serial: String,
         result: Result<String, String>,
     },
+    InstallBatch {
+        serial: String,
+        result: Result<BatchSummary, String>,
+    },
+    PushBatch {
+        serial: String,
+        result: Result<BatchSummary, String>,
+    },
+    GoogleBatch {
+        serial: String,
+        enable: bool,
+        result: Result<usize, String>,
+    },
+    PackageInfo {
+        serial: String,
+        pkg: String,
+        result: Result<String, String>,
+    },
+    UninstallLockQuery {
+        serial: String,
+        pkg: String,
+        result: Result<UninstallLockInfo, String>,
+    },
+    UninstallLockSet {
+        serial: String,
+        result: Result<String, String>,
+    },
+    Foreground {
+        serial: String,
+        result: Result<(String, String), String>,
+    },
+    Wireless {
+        serial: String,
+        connect: bool,
+        result: Result<String, String>,
+    },
     ExtractApk {
         serial: String,
         pkg: String,
@@ -192,8 +291,17 @@ pub fn job_topic(job: &Job) -> &'static str {
             ActionKind::Terminal => "terminal",
             ActionKind::Other => "action_other",
             ActionKind::SystemUi => "action_sysui",
+            ActionKind::NoLevel => "action_nolevel",
         },
         Job::Install { .. } => "install",
+        Job::InstallBatch { .. } => "install_batch",
+        Job::PushBatch { .. } => "push_batch",
+        Job::GoogleBatch { .. } => "google_batch",
+        Job::PackageInfo { .. } => "package_info",
+        Job::UninstallLockQuery { .. } => "uninstall_lock_query",
+        Job::UninstallLockSet { .. } => "uninstall_lock_set",
+        Job::Foreground { .. } => "foreground",
+        Job::Wireless { .. } => "wireless",
         Job::AdbCommand { .. } => "terminal",
         Job::ExtractApk { .. } => "extract",
         Job::Screenshot { .. } => "screenshot",
@@ -243,6 +351,26 @@ pub async fn run_request(req: Request) -> Response {
         topic: req.topic,
         event,
     }
+}
+
+fn reset_batch_log(path: &str) -> Result<(), String> {
+    if let Some(parent) = Path::new(path).parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("無法建立 Log 目錄（{}）：{e}", parent.display()))?;
+        }
+    }
+    std::fs::write(path, b"").map_err(|e| format!("無法寫入 Log 檔（{path}）：{e}"))
+}
+
+fn append_batch_log(path: &str, text: &str) -> Result<(), String> {
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .map_err(|e| format!("無法寫入 Log 檔（{path}）：{e}"))?;
+    file.write_all(text.as_bytes())
+        .map_err(|e| format!("無法寫入 Log 檔（{path}）：{e}"))
 }
 
 pub async fn run_job(job: Job) -> Event {
@@ -295,9 +423,201 @@ pub async fn run_job(job: Job) -> Event {
                 result,
             }
         }
-        Job::Install { adb, serial, path, downgrade } => {
-            let result = AdbClient::new(adb).install_apk(&serial, &path, downgrade).await;
+        Job::Install {
+            adb,
+            serial,
+            path,
+            downgrade,
+            bypass_low_sdk,
+        } => {
+            let result = AdbClient::new(adb)
+                .install_apk(&serial, &path, downgrade, bypass_low_sdk)
+                .await;
             Event::Install { serial, result }
+        }
+        Job::InstallBatch {
+            adb,
+            serial,
+            paths,
+            downgrade,
+            bypass_low_sdk,
+            log_path,
+        } => {
+            let result = async {
+                reset_batch_log(&log_path)?;
+                let client = AdbClient::new(adb);
+                let total = paths.len();
+                let mut success = 0usize;
+                let mut log = String::new();
+                for path in paths {
+                    if let Err(e) = client
+                        .install_apk(&serial, &path, downgrade, bypass_low_sdk)
+                        .await
+                    {
+                        let line = format!("{path}: {e}\r\n");
+                        append_batch_log(&log_path, &line)?;
+                        log.push_str(&line);
+                    } else {
+                        success += 1;
+                    }
+                }
+                Ok(BatchSummary { total, success, log })
+            }
+            .await;
+            Event::InstallBatch { serial, result }
+        }
+        Job::PushBatch {
+            adb,
+            serial,
+            paths,
+            remote_dir,
+            log_path,
+        } => {
+            let result = async {
+                reset_batch_log(&log_path)?;
+                let client = AdbClient::new(adb);
+                let total = paths.len();
+                let mut success = 0usize;
+                let mut log = String::new();
+                for path in paths {
+                    let file_name = Path::new(&path)
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| path.clone());
+                    let remote = format!("{remote_dir}{file_name}");
+                    if let Err(e) = client.push_file(&serial, &path, &remote).await {
+                        let line = format!("{path}: {e}\r\n");
+                        append_batch_log(&log_path, &line)?;
+                        log.push_str(&line);
+                    } else {
+                        success += 1;
+                    }
+                }
+                Ok(BatchSummary { total, success, log })
+            }
+            .await;
+            Event::PushBatch { serial, result }
+        }
+        Job::GoogleBatch {
+            adb,
+            serial,
+            packages,
+            enable,
+        } => {
+            let result = async {
+                let client = AdbClient::new(adb);
+                let mut success = 0usize;
+                for pkg in packages {
+                    let cmd = if enable {
+                        format!("pm enable {pkg}")
+                    } else {
+                        format!("pm disable-user {pkg}")
+                    };
+                    if client.shell_action(&serial, &cmd).await.is_ok() {
+                        success += 1;
+                    }
+                }
+                Ok(success)
+            }
+            .await;
+            Event::GoogleBatch {
+                serial,
+                enable,
+                result,
+            }
+        }
+        Job::PackageInfo { adb, serial, pkg } => {
+            let result = AdbClient::new(adb).package_info(&serial, &pkg).await;
+            Event::PackageInfo {
+                serial,
+                pkg,
+                result,
+            }
+        }
+        Job::UninstallLockQuery { adb, serial, pkg } => {
+            let result = async {
+                let client = AdbClient::new(adb);
+                let third = client.shell(&serial, "pm list package -3", 20).await?;
+                if !third.contains(&pkg) {
+                    return Err("本功能仅适用于第三方软件！".to_string());
+                }
+                let sdk_text = client
+                    .shell(&serial, "getprop ro.build.version.sdk", 15)
+                    .await?;
+                let sdk = sdk_text
+                    .trim()
+                    .parse::<u32>()
+                    .map_err(|_| format!("无法解析 Android SDK：{}", sdk_text.trim()))?;
+                if sdk < 25 {
+                    return Err("本功能不支持安卓7.1.2以下的系统".to_string());
+                }
+                if sdk > 35 {
+                    return Err("本功能不支持安卓15以上的系统".to_string());
+                }
+                let num = crate::original_ops::uninstall_lock_code(sdk)
+                    .ok_or_else(|| format!("当前 Android SDK {sdk} 不支援卸载锁"))?;
+                let query = crate::original_ops::uninstall_lock_query_command(num, &pkg);
+                let out = client.shell(&serial, &query, 20).await?;
+                Ok(UninstallLockInfo {
+                    num,
+                    locked: out.contains('1'),
+                })
+            }
+            .await;
+            Event::UninstallLockQuery {
+                serial,
+                pkg,
+                result,
+            }
+        }
+        Job::UninstallLockSet {
+            adb,
+            serial,
+            pkg,
+            num,
+            allow,
+        } => {
+            let result = async {
+                let client = AdbClient::new(adb);
+                if allow {
+                    let cmd = crate::original_ops::uninstall_lock_set_command(num, &pkg, false);
+                    client.shell(&serial, &cmd, 20).await?;
+                    Ok(format!("已允许卸载 {pkg}"))
+                } else {
+                    let cmd = crate::original_ops::uninstall_lock_set_command(num, &pkg, true);
+                    client.shell(&serial, &cmd, 20).await?;
+                    let query = crate::original_ops::uninstall_lock_query_command(num, &pkg);
+                    let out = client.shell(&serial, &query, 20).await?;
+                    if out.contains('1') {
+                        Ok(format!("已禁止卸载 {pkg}"))
+                    } else {
+                        Ok(format!("当前系统不允许此操作，本功能不可用！{pkg}"))
+                    }
+                }
+            }
+            .await;
+            Event::UninstallLockSet { serial, result }
+        }
+        Job::Foreground { adb, serial } => {
+            let result = AdbClient::new(adb).foreground_package(&serial).await;
+            Event::Foreground { serial, result }
+        }
+        Job::Wireless {
+            adb,
+            serial,
+            connect,
+        } => {
+            let client = AdbClient::new(adb);
+            let result = if connect {
+                client.wireless_enable(&serial).await
+            } else {
+                client.wireless_disable(&serial).await
+            };
+            Event::Wireless {
+                serial,
+                connect,
+                result,
+            }
         }
         Job::AdbCommand { adb, serial, args, label } => {
             let refs: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
@@ -316,11 +636,19 @@ pub async fn run_job(job: Job) -> Event {
             pkg,
             dest_dir,
         } => {
-            let dest = Path::new(&dest_dir)
-                .join(format!("{pkg}.apk"))
-                .display()
-                .to_string();
-            let result = AdbClient::new(adb).extract_apk(&serial, &pkg, &dest).await;
+            let client = AdbClient::new(adb);
+            let version = client
+                .version_name(&serial, &pkg)
+                .await
+                .map(|v| safe_filename_part(&v))
+                .unwrap_or_default();
+            let file_name = if version.is_empty() {
+                format!("{pkg}.apk")
+            } else {
+                format!("{pkg}_{version}.apk")
+            };
+            let dest = Path::new(&dest_dir).join(file_name).display().to_string();
+            let result = client.extract_apk(&serial, &pkg, &dest).await;
             Event::ExtractApk {
                 serial,
                 pkg,
@@ -393,6 +721,18 @@ pub async fn run_job(job: Job) -> Event {
             Event::Script { serial, result }
         }
     }
+}
+
+fn safe_filename_part(text: &str) -> String {
+    let mut out = String::new();
+    for ch in text.trim().chars() {
+        if ch.is_control() || matches!(ch, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') {
+            out.push('_');
+        } else {
+            out.push(ch);
+        }
+    }
+    out.trim_matches('.').trim().to_string()
 }
 
 #[cfg(test)]

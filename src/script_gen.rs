@@ -484,45 +484,7 @@ pub fn open_url(url: &str) -> Result<(), String> {
 
 /// The original initializes the "时间" field with the local date/time string.
 pub fn now_local_datetime() -> String {
-    #[cfg(windows)]
-    {
-        #[repr(C)]
-        struct SystemTime {
-            year: u16,
-            month: u16,
-            day_of_week: u16,
-            day: u16,
-            hour: u16,
-            minute: u16,
-            second: u16,
-            milliseconds: u16,
-        }
-        #[link(name = "kernel32")]
-        extern "system" {
-            fn GetLocalTime(lp_system_time: *mut SystemTime);
-        }
-        let mut st = SystemTime {
-            year: 0,
-            month: 0,
-            day_of_week: 0,
-            day: 0,
-            hour: 0,
-            minute: 0,
-            second: 0,
-            milliseconds: 0,
-        };
-        unsafe {
-            GetLocalTime(&mut st);
-        }
-        format!(
-            "{}/{}/{} {}:{:02}:{:02}",
-            st.year, st.month, st.day, st.hour, st.minute, st.second
-        )
-    }
-    #[cfg(not(windows))]
-    {
-        String::new()
-    }
+    crate::local_time::now_datetime()
 }
 
 #[cfg(test)]

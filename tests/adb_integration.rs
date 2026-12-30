@@ -232,6 +232,7 @@ async fn install_and_extract_apk_use_expected_arguments() {
         serial: "FAKE123".to_string(),
         path: r"C:\tmp\app.apk".to_string(),
         downgrade: false,
+        bypass_low_sdk: false,
     })
     .await;
     match ev {
@@ -261,7 +262,7 @@ async fn install_and_extract_apk_use_expected_arguments() {
         other => panic!("unexpected event: {other:?}"),
     }
     let log = h.log_text();
-    assert!(log.contains("-s FAKE123 install -r C:\\tmp\\app.apk"), "{log}");
+    assert!(log.contains("-s FAKE123 install C:\\tmp\\app.apk"), "{log}");
     assert!(log.contains("-s FAKE123 shell pm path com.example.app"), "{log}");
     assert!(
         log.contains(&format!("-s FAKE123 pull /data/app/com.example/base.apk {expected_dest}")),
@@ -281,6 +282,7 @@ async fn failed_install_is_reported_and_bad_package_is_rejected_before_pm_path()
         serial: "FAKE123".to_string(),
         path: "bad.apk".to_string(),
         downgrade: false,
+        bypass_low_sdk: false,
     })
     .await;
     match ev {
@@ -550,6 +552,7 @@ async fn install_downgrade_adds_dash_d_and_host_adb_command_uses_direct_args() {
         serial: "FAKE123".to_string(),
         path: "C:\\tmp\\old.apk".to_string(),
         downgrade: true,
+        bypass_low_sdk: false,
     })
     .await;
     match ev {
@@ -592,4 +595,271 @@ async fn battery_sample_reads_level_temp_and_optional_power() {
 
     let s = c.battery_sample("FAKE123", true).await.unwrap();
     assert_eq!(s.power_w.as_deref(), Some("12.5"));
+}
+
+
+#[tokio::test]
+async fn original_install_flags_batch_summary_and_log_are_exact() {
+    let h = Harness::new(
+        vec![json!({
+            "contains": "bad.apk",
+            "stdout": "Failure [INSTALL_FAILED_INVALID_APK]\r\n",
+            "exit": 1
+        })],
+        json!({"stdout": "Performing Streamed Install\r\nSuccess\r\n"}),
+    );
+    let adb = h.exe.display().to_string();
+    let ev = run_job(Job::Install {
+        adb: adb.clone(),
+        serial: "FAKE123".to_string(),
+        path: "C:\\tmp\\app.apk".to_string(),
+        downgrade: true,
+        bypass_low_sdk: true,
+    })
+    .await;
+    assert!(matches!(ev, Event::Install { result: Ok(_), .. }));
+    assert!(h.log_text().contains(
+        "-s FAKE123 install --bypass-low-target-sdk-block -r -d C:\\tmp\\app.apk"
+    ));
+
+    let log_path = h.path().join("Log").join("file.txt");
+    let ev = run_job(Job::InstallBatch {
+        adb,
+        serial: "FAKE123".to_string(),
+        paths: vec!["C:\\tmp\\ok.apk".to_string(), "C:\\tmp\\bad.apk".to_string()],
+        downgrade: false,
+        bypass_low_sdk: true,
+        log_path: log_path.display().to_string(),
+    })
+    .await;
+    match ev {
+        Event::InstallBatch { result: Ok(summary), .. } => {
+            assert_eq!(summary.total, 2);
+            assert_eq!(summary.success, 1);
+            assert!(summary.log.contains("bad.apk"));
+            assert!(summary.log.contains("INSTALL_FAILED_INVALID_APK"));
+        }
+        other => panic!("unexpected install batch event: {other:?}"),
+    }
+    let log = h.log_text();
+    assert!(log.contains("-s FAKE123 install --bypass-low-target-sdk-block C:\\tmp\\ok.apk"), "{log}");
+    assert!(log.contains("-s FAKE123 install --bypass-low-target-sdk-block C:\\tmp\\bad.apk"), "{log}");
+    let saved = fs::read_to_string(&log_path).unwrap();
+    assert!(saved.contains("C:\\tmp\\bad.apk"));
+    assert!(saved.contains("INSTALL_FAILED_INVALID_APK"));
+}
+
+#[tokio::test]
+async fn push_batch_uses_original_remote_concatenation_and_detects_pushed() {
+    let h = Harness::new(
+        vec![json!({
+            "contains": "bad.txt",
+            "stdout": "adb: error: failed to copy bad.txt\r\n",
+            "exit": 1
+        })],
+        json!({"stdout": "1 file pushed, 0 skipped. 0.1 MB/s\r\n"}),
+    );
+    let log_path = h.path().join("Log").join("file.txt");
+    let ev = run_job(Job::PushBatch {
+        adb: h.exe.display().to_string(),
+        serial: "FAKE123".to_string(),
+        paths: vec!["C:\\tmp\\ok.txt".to_string(), "C:\\tmp\\bad.txt".to_string()],
+        remote_dir: "/sdcard/".to_string(),
+        log_path: log_path.display().to_string(),
+    })
+    .await;
+    match ev {
+        Event::PushBatch { result: Ok(summary), .. } => {
+            assert_eq!(summary.total, 2);
+            assert_eq!(summary.success, 1);
+            assert!(summary.log.contains("bad.txt"));
+        }
+        other => panic!("unexpected push batch event: {other:?}"),
+    }
+    let log = h.log_text();
+    assert!(log.contains("-s FAKE123 push C:\\tmp\\ok.txt /sdcard/ok.txt"), "{log}");
+    assert!(log.contains("-s FAKE123 push C:\\tmp\\bad.txt /sdcard/bad.txt"), "{log}");
+}
+
+#[tokio::test]
+async fn google_foreground_and_wireless_jobs_use_original_commands() {
+    let h = Harness::new(
+        vec![
+            rule("pm enable", "Package com.a new state: enabled\r\n"),
+            rule("pm disable-user", "Package com.a new state: disabled-user\r\n"),
+            rule(
+                "dumpsys window",
+                "  mCurrentFocus=Window{abc u0 com.android.settings/com.android.settings.Settings}\r\n",
+            ),
+            rule("ip addr", "    inet 192.168.1.50/24 scope global wlan0\r\n"),
+            rule("tcpip 5555", "restarting in TCP mode port: 5555\r\n"),
+            rule("connect 192.168.1.50", "connected to 192.168.1.50:5555\r\n"),
+            rule("disconnect", "disconnected FAKE123\r\n"),
+        ],
+        json!({}),
+    );
+    let adb = h.exe.display().to_string();
+    let ev = run_job(Job::GoogleBatch {
+        adb: adb.clone(),
+        serial: "FAKE123".to_string(),
+        packages: vec!["com.a".to_string(), "com.b".to_string()],
+        enable: true,
+    })
+    .await;
+    match ev {
+        Event::GoogleBatch { enable: true, result: Ok(2), .. } => {}
+        other => panic!("unexpected google event: {other:?}"),
+    }
+    let ev = run_job(Job::GoogleBatch {
+        adb: adb.clone(),
+        serial: "FAKE123".to_string(),
+        packages: vec!["com.a".to_string()],
+        enable: false,
+    })
+    .await;
+    assert!(matches!(ev, Event::GoogleBatch { enable: false, result: Ok(1), .. }));
+
+    let ev = run_job(Job::Foreground {
+        adb: adb.clone(),
+        serial: "FAKE123".to_string(),
+    })
+    .await;
+    match ev {
+        Event::Foreground { result: Ok((pkg, act)), .. } => {
+            assert_eq!(pkg, "com.android.settings");
+            assert_eq!(act, "com.android.settings.Settings");
+        }
+        other => panic!("unexpected foreground event: {other:?}"),
+    }
+
+    let ev = run_job(Job::Wireless {
+        adb: adb.clone(),
+        serial: "FAKE123".to_string(),
+        connect: true,
+    })
+    .await;
+    match ev {
+        Event::Wireless { result: Ok(msg), .. } => assert!(msg.contains("192.168.1.50")),
+        other => panic!("unexpected wireless connect event: {other:?}"),
+    }
+    let ev = run_job(Job::Wireless {
+        adb,
+        serial: "FAKE123".to_string(),
+        connect: false,
+    })
+    .await;
+    assert!(matches!(ev, Event::Wireless { result: Ok(_), .. }));
+
+    let log = h.log_text();
+    assert!(log.contains("-s FAKE123 shell pm enable com.a"), "{log}");
+    assert!(log.contains("-s FAKE123 shell pm enable com.b"), "{log}");
+    assert!(log.contains("-s FAKE123 shell pm disable-user com.a"), "{log}");
+    assert!(!log.contains("disable-user --user 0"), "{log}");
+    assert!(log.lines().any(|l| l == "tcpip 5555"), "{log}");
+    assert!(log.lines().any(|l| l == "connect 192.168.1.50"), "{log}");
+    assert!(log.contains("-s FAKE123 disconnect FAKE123"), "{log}");
+}
+
+#[tokio::test]
+async fn extract_apk_uses_package_and_version_name_filename() {
+    let h = Harness::new(
+        vec![
+            rule("versionName=", "    versionName=1.2.3-beta\r\n"),
+            rule("pm path com.example.app", "package:/data/app/com.example/base.apk\r\n"),
+            rule("pull", "1 file pulled, 0 skipped.\r\n"),
+        ],
+        json!({}),
+    );
+    let dest_dir = h.path().join("ApkExt");
+    let ev = run_job(Job::ExtractApk {
+        adb: h.exe.display().to_string(),
+        serial: "FAKE123".to_string(),
+        pkg: "com.example.app".to_string(),
+        dest_dir: dest_dir.display().to_string(),
+    })
+    .await;
+    match ev {
+        Event::ExtractApk { dest, result, .. } => {
+            let expected = dest_dir.join("com.example.app_1.2.3-beta.apk");
+            assert_eq!(PathBuf::from(&dest), expected);
+            assert!(result.unwrap().contains("已提取到"));
+        }
+        other => panic!("unexpected extract event: {other:?}"),
+    }
+}
+
+
+#[tokio::test]
+async fn package_info_and_uninstall_lock_use_original_service_calls() {
+    let h = Harness::new(
+        vec![
+            rule("pm list package -3", "package:com.a\r\npackage:com.b\r\n"),
+            rule("getprop ro.build.version.sdk", "33\r\n"),
+            rule("service call package 134", "Result: Parcel(00000001 '....')\r\n"),
+            rule("service call package 133", "Result: Parcel(00000000 '....')\r\n"),
+            rule(
+                "findstr \"version\"",
+                "    versionCode=10 minSdk=24 targetSdk=34\r\n    versionName=1.2.3\r\n",
+            ),
+            rule("primaryCpuAbi", "    primaryCpuAbi=arm64-v8a\r\n"),
+        ],
+        json!({}),
+    );
+    let adb = h.exe.display().to_string();
+    let ev = run_job(Job::PackageInfo {
+        adb: adb.clone(),
+        serial: "FAKE123".to_string(),
+        pkg: "com.a".to_string(),
+    })
+    .await;
+    match ev {
+        Event::PackageInfo { result: Ok(info), .. } => {
+            assert!(info.contains("versionName=1.2.3"));
+            assert!(info.contains("arm64-v8a"));
+        }
+        other => panic!("unexpected package info event: {other:?}"),
+    }
+
+    let ev = run_job(Job::UninstallLockQuery {
+        adb: adb.clone(),
+        serial: "FAKE123".to_string(),
+        pkg: "com.a".to_string(),
+    })
+    .await;
+    match ev {
+        Event::UninstallLockQuery { result: Ok(info), .. } => {
+            assert_eq!(info.num, 133);
+            assert!(info.locked);
+        }
+        other => panic!("unexpected lock query event: {other:?}"),
+    }
+
+    let ev = run_job(Job::UninstallLockSet {
+        adb: adb.clone(),
+        serial: "FAKE123".to_string(),
+        pkg: "com.a".to_string(),
+        num: 133,
+        allow: false,
+    })
+    .await;
+    match ev {
+        Event::UninstallLockSet { result: Ok(msg), .. } => assert!(msg.contains("已禁止卸载 com.a")),
+        other => panic!("unexpected lock set event: {other:?}"),
+    }
+    let ev = run_job(Job::UninstallLockSet {
+        adb,
+        serial: "FAKE123".to_string(),
+        pkg: "com.a".to_string(),
+        num: 133,
+        allow: true,
+    })
+    .await;
+    match ev {
+        Event::UninstallLockSet { result: Ok(msg), .. } => assert!(msg.contains("已允许卸载 com.a")),
+        other => panic!("unexpected lock set event: {other:?}"),
+    }
+    let log = h.log_text();
+    assert!(log.contains("-s FAKE123 shell service call package 134 s16 com.a i32 0"), "{log}");
+    assert!(log.contains("-s FAKE123 shell service call package 133  s16  com.a i32 1 i32 0"), "{log}");
+    assert!(log.contains("-s FAKE123 shell service call package 133  s16  com.a i32 0 i32 0"), "{log}");
 }
