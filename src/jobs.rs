@@ -184,6 +184,13 @@ impl RequestTracker {
     pub fn invalidate_device_topics(&mut self) {
         self.latest.retain(|k, _| *k == "devices");
     }
+
+    /// Drop every topic, including an in-flight device-list request. Used when
+    /// the adb path becomes invalid/changes so an old adb's device list can
+    /// never repopulate the UI after the state was cleared.
+    pub fn invalidate_all(&mut self) {
+        self.latest.clear();
+    }
 }
 
 pub async fn run_request(req: Request) -> Response {
@@ -301,5 +308,10 @@ mod tests {
         assert!(!tracker.accept("screenshot", screenshot));
         assert!(!tracker.accept("overview", new_overview));
         assert!(tracker.accept("devices", devices));
+
+        let screenshot2 = tracker.issue("screenshot");
+        tracker.invalidate_all();
+        assert!(!tracker.accept("screenshot", screenshot2));
+        assert!(!tracker.accept("devices", devices));
     }
 }

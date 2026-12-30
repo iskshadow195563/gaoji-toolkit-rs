@@ -66,6 +66,7 @@ SELFTEST_DEVICE: PASS
 - `scripts/gui_smoke.py`：release exe 啟動，首個可見視窗 **0.26 s**，PrintWindow 截圖成功。
 - 在 release GUI 實際點擊「讀取 CPU 頻率」按鈕後顯示 8 個核心：`CPU0: 1250 MHz … CPU7: 2032 MHz`（截圖存於本機 `target/gui_smoke_cpu.png`，未提交以免帶入裝置序號）。
 - CPU 頻率表（core0）由 `--selftest-device` 真機讀取驗證。
+- 在 release GUI 實際點擊「截圖」分頁 →「擷取螢幕」：`target/release/screenshots/screenshot.png` 產生，視窗內出現圖片預覽（測試時手機螢幕關閉所以預覽為黑色 1080×2400），狀態列顯示「截圖已儲存」；證明 GUI 的截圖預覽路徑端到端可用。
 
 ## 4. 乾淨 checkout 的 CI 等效驗證
 
@@ -78,7 +79,7 @@ cargo test --locked
 cargo build --release --locked
 ```
 
-在 commit `33c054396932c71937af3914ab7b57c79cc9fa00` 的乾淨 clone 上實際執行：`cargo test --locked` → 10 個單元測試 + 10 個整合測試全部通過（20 passed, 0 failed）；`cargo build --release --locked` → Finished release，產物 `target/release/gaoji-toolkit.exe` 3,824,640 bytes。完整紀錄見本機 `target/evidence/clean-checkout.txt`。
+在 GitHub 遠端 `main` 的乾淨 clone（v0.2.0 最終程式碼）上實際執行：`cargo test --locked` → 10 個單元測試 + 10 個整合測試全部通過（20 passed, 0 failed）；`cargo build --release --locked` → Finished release，產物 `target/release/gaoji-toolkit.exe`。完整紀錄見本機 `target/evidence/clean-checkout.txt`。
 
 ## 5. GitHub Actions 排程狀況（2026-12-31）
 

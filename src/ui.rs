@@ -292,6 +292,7 @@ impl GaojiApp {
             self.devices_loading = false;
             self.selected_serial = None;
             self.reset_device_data();
+            self.tracker.invalidate_all();
             self.set_error("找不到 adb.exe，請到「設定」指定 adb 路徑");
             return;
         };
@@ -1464,6 +1465,7 @@ impl GaojiApp {
                         self.devices.clear();
                         self.selected_serial = None;
                         self.reset_device_data();
+                        self.tracker.invalidate_all();
                     }
                 }
             }
