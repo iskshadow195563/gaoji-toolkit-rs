@@ -1,0 +1,93 @@
+# v0.2.0 驗證紀錄
+
+日期：2026-12-31（Asia/Hong_Kong）
+環境：Windows 11（x64）、Rust 1.98、Redmi Note 10 Pro（Android 13）USB、SDK adb 37.0.3。
+
+## 1. 自動化測試（本機）
+
+```powershell
+cargo test --locked
+```
+
+結果：**10 個單元測試 + 10 個整合測試全部通過（20 passed, 0 failed）**。
+
+- 單元測試：`adb.rs` 命令建構確認不經 `cmd.exe`、CPU 頻率 kHz→MHz 換算、明確不存在的自訂 adb 路徑被拒絕、套件名稱驗證；`model.rs` 裝置／getprop／電池（忽略 Max charging voltage）／wm override／套件解析；`jobs.rs` 的 `RequestTracker` 世代過濾（只接受每主題最新請求、切換裝置時丟棄所有裝置主題）。
+- 假 adb 整合測試（`tests/adb_integration.rs`，使用 `src/bin/fake-adb.rs`）：
+  - `reads_use_direct_adb_and_parse_overview`：確認 `devices -l`、`-s FAKE123 shell getprop/wm size/wm density/dumpsys battery`、`scaling_cur_freq` 的精確參數，且日誌沒有 `cmd.exe`／`/c`。
+  - `cpu_frequency_table_job_reports_core_and_serial`：`CpuTable` 任務傳遞 core 與 serial，命令為 `cpu2/cpufreq/scaling_available_frequencies`。
+  - `package_display_and_battery_writes_pass_exact_arguments`：逐條驗證停用／啟用／清除資料／卸載（使用者／完全）／強制停止／啟動／wm size／wm density／settings put／dumpsys battery set/reset 的精確 adb 參數。
+  - `failed_write_propagates_stderr_and_nonzero_exit`：非零退出與 `DELETE_FAILED_DEVICE_POLICY_MANAGER` 錯誤原文回傳為 `Err`。
+  - `install_and_extract_apk_use_expected_arguments`：`install -r`、`pm path`、`pull` 的參數與成功事件。
+  - `failed_install_is_reported_and_bad_package_is_rejected_before_pm_path`：安裝失敗原文回傳；`../evil` 被拒且不會執行 `pm path`。
+  - `screenshot_job_writes_png_and_decodes_rgba`：假 adb 串流 2×3 PNG → `Job::Screenshot` 寫檔、解碼成 RGBA、事件帶 serial。
+  - `reboot_job_passes_mode_and_serial`：`-s FAKE123 reboot recovery` 與 `-s FAKE123 reboot`。
+  - `timeout_kills_child_and_never_reaches_marker`：子程序延遲 1500 ms；1 秒逾時後回傳 `Err("逾時")`；等待 900 ms 後 marker 不存在（子程序被 kill_on_drop 終止）。
+  - `missing_fake_adb_binary_is_an_error_not_silence`。
+
+## 2. 真機端到端自測
+
+```powershell
+cargo run --bin gaoji-toolkit -- --selftest-device
+```
+
+實際輸出摘要（完整輸出見本機 `target/evidence/selftest-device.txt`，該目錄被 gitignore）：
+
+```
+overview: Redmi Redmi Note 10 Pro Android 13 API 33
+PASS overview brand/model
+PASS overview wm_size
+cpu frequencies MHz: [500, 500, 500, 500, 437, 437, 437, 659]
+PASS cpu frequencies read
+cpu0 available MHz: [2000, 1800, 1725, 1625, 1525, 1450, 1350, 1250, 1075, 1000, 925, 850, 750, 675, 600, 500]
+PASS cpu0 frequency table read
+third-party packages: 49
+PASS package list read
+display: 1080x2400 440 1
+PASS display state read
+PASS screenshot event serial
+PASS screenshot PNG file on disk
+PASS screenshot decoded to RGBA
+screenshot: 1080x2400, 15580 bytes
+PASS extract_apk writes a non-empty file
+extract_apk: ... com.android.shell.apk ... (176809 bytes)
+PASS battery set level applied and read back
+battery set level 42: out="" readback=Some(42)
+PASS battery reset restores real level
+battery reset: out="" readback=Some(61) original=Some(61)
+PASS settings put animation scale (idempotent) read back
+window_animation_scale kept at 1.0
+SELFTEST_DEVICE: PASS
+```
+
+限制：`--selftest-device` 不會在真機執行停用、卸載、清除資料、安裝 APK 或重啟（避免破壞使用者手機資料）；這些以第 1 節的假 adb 整合測試驗證精確參數、成功與失敗輸出。真機只做唯讀 + 可還原寫入（電池模擬後 `dumpsys battery reset` 還原 61%；動畫縮放寫回原值 1.0）。
+
+## 3. GUI 冒煙測試
+
+- `scripts/gui_smoke.py`：release exe 啟動，首個可見視窗 **0.26 s**，PrintWindow 截圖成功。
+- 在 release GUI 實際點擊「讀取 CPU 頻率」按鈕後顯示 8 個核心：`CPU0: 1250 MHz … CPU7: 2032 MHz`（截圖存於本機 `target/gui_smoke_cpu.png`，未提交以免帶入裝置序號）。
+- CPU 頻率表（core0）由 `--selftest-device` 真機讀取驗證。
+
+## 4. 乾淨 checkout 的 CI 等效驗證
+
+本機從 GitHub 遠端重新 clone 到獨立目錄後執行與 workflow 完全相同的命令：
+
+```powershell
+git clone https://github.com/iskshadow195563/gaoji-toolkit-rs.git clean-copy
+cd clean-copy
+cargo test --locked
+cargo build --release --locked
+```
+
+在 commit `33c054396932c71937af3914ab7b57c79cc9fa00` 的乾淨 clone 上實際執行：`cargo test --locked` → 10 個單元測試 + 10 個整合測試全部通過（20 passed, 0 failed）；`cargo build --release --locked` → Finished release，產物 `target/release/gaoji-toolkit.exe` 3,824,640 bytes。完整紀錄見本機 `target/evidence/clean-checkout.txt`。
+
+## 5. GitHub Actions 排程狀況（2026-12-31）
+
+- 倉庫 Actions 已啟用（`gh api repos/.../actions/permissions` → `{"enabled":true,"allowed_actions":"all"}`）；workflow `build` 狀態 active。
+- 觸發紀錄：
+  - 2026-12-30T19:06:52Z `main` push（windows-latest）run 52819862917；tag v0.1.0 run 52819884204。兩者停在 queued **16 分鐘**，無 job steps，之後手動取消。
+  - 改為 `windows-2022`、加入 `workflow_dispatch` 後：2026-12-30T19:27:53Z push run 52823497206、19:28:01Z workflow_dispatch run 52823518748，狀態仍為 queued、runner_name=null、steps=0。
+- 排查：GitHub Status API 顯示 Actions operational；job labels 正確（`windows-2022`）；不是 YAML 或 billing 設定（公開倉庫、Actions 已啟用）。查詢社群回報，2026-12-17～12-30 期間有多起公開倉庫的 hosted runner 無法取得、Linux/Windows 都卡在 queued 的案例：
+  - https://github.com/orgs/community/discussions/216835 （Since December 30, 2026, both ubuntu-latest and windows-latest stuck）
+  - https://github.com/orgs/community/discussions/216729 （stuck queued 12 days）
+  - https://github.com/storytold/photocraft/issues/27626 （Windows jobs never get a runner, 2026-12-22）
+- 結論：**GitHub 端 hosted runner 配置異常**，非本倉庫 workflow 問題；因此以第 4 節的乾淨 checkout 重跑 `cargo test --locked` + `cargo build --release --locked` 作為本地等效驗證。待 GitHub runner 恢復後，push 或 workflow_dispatch 即可自動重跑。
