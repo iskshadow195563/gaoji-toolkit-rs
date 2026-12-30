@@ -61,6 +61,7 @@ Rust 版的對應設計：
 - 電池自動統計的充電功率開關改為原版流程：必須使用無線 ADB、檢查 powerdumper App 是否安裝、啟動 App、失敗顯示「App未安装／请先安装《功率计》App」並恢復未勾選。
 - 首次一次性提示：小米／Redmi／黑鯊裝置顯示原版 MIUI/HyperOS USB 安全設定提醒（`miSafeDebug`）；啟動滿約 10 秒顯示「本工具永久免费，谨防倒卖！」（`showAlwaysFreeDiag`），按「我了解这是免费软件」開啟官網與作者 B 站並永久關閉提示。
 - 應用管理新增選取套件的名稱／圖示解析（`apk-info` 1.1.1，Apache-2.0）；以單一 APK 暫存解析避免整批拉取，PNG/WebP 圖示以 egui texture 顯示，失敗時快取 fallback 避免重試迴圈。
+- 設定預設值與原版對齊：`autoFill` 改為預設開啟，並以單元測試鎖定 `showAndroid10=true`、`showAlwaysFreeDiag=true`、`miSafeDebug=false`、`assHelp=false`、PushToPc 系列 false、`pushFilePath=/sdcard/`、`DThemeNum=3`、`StartPageIndex=0`。
 - 本版仍在補齊原版 1:1 功能中；完整設定項（主題循環、CPU 間隔）、顯示控制 dp 換算／手機端截屏、應用圖示／中文名稱等尚在進行。
 
 ## v0.3.1 修正
@@ -100,7 +101,7 @@ cargo run -- --diagnose
 cargo run -- --selftest-device
 ```
 
-`cargo test` 包含 37 個單元測試、25 個假 adb 整合測試與 1 個 APK metadata fixture 整合測試（共 63 passed；原版模板／片段精確字串、選區取代、ScriptStore、操作歷史、Google 18 項、前景解析、無線 ADB、安裝／推送批次、降級與 bypass 旗標、版本提取、軟體資訊、卸載鎖 service call、智能卸載分流、powerdumper 啟動檢查、小米品牌判斷、無級調節換算、DPI／dp 換算、五組主題色表、原版 10 分頁順序、硬體資訊解析（開機時間／UFS）、APK label 解析、手機截屏 pull/rm、命令建構、逾時、UTF-8 截尾、在線裝置判斷等）。假 adb 由 `src/bin/fake-adb.rs` 編譯，只作為測試替身，不會進入 Release 的 `gaoji-toolkit.exe`。
+`cargo test` 包含 38 個單元測試、25 個假 adb 整合測試與 1 個 APK metadata fixture 整合測試（共 64 passed；原版模板／片段精確字串、選區取代、ScriptStore、操作歷史、Google 18 項、前景解析、無線 ADB、安裝／推送批次、降級與 bypass 旗標、版本提取、軟體資訊、卸載鎖 service call、智能卸載分流、powerdumper 啟動檢查、小米品牌判斷、無級調節換算、DPI／dp 換算、五組主題色表、原版 10 分頁順序、硬體資訊解析（開機時間／UFS）、APK label 解析、設定預設值、手機截屏 pull/rm、命令建構、逾時、UTF-8 截尾、在線裝置判斷等）。假 adb 由 `src/bin/fake-adb.rs` 編譯，只作為測試替身，不會進入 Release 的 `gaoji-toolkit.exe`。
 
 需求：Rust 1.80+（本專案以 1.98 編譯）。Windows 上用 MSVC 或 GNU 工具鏈皆可；GitHub Actions 使用 `windows-latest` 預設 MSVC。
 

@@ -87,7 +87,7 @@ impl Default for Settings {
             clear_output: false,
             start_page: 0,
             ass_help: false,
-            auto_fill: false,
+            auto_fill: true,
             push_path: "/sdcard/".to_string(),
             push_to_pc: false,
             push_to_pc_delete: false,
@@ -4752,5 +4752,23 @@ mod tests {
             let index = TABS.iter().position(|(candidate, _)| *candidate == tab).unwrap();
             assert!(index < 8, "{key} should map to one of the first 8 original pages");
         }
+    }
+
+    #[test]
+    fn settings_defaults_match_original_application_settings() {
+        let settings = Settings::default();
+        assert!(settings.auto_fill, "original autoFill default is true");
+        assert!(settings.show_android10);
+        assert!(settings.show_always_free_diag);
+        assert!(!settings.mi_safe_debug);
+        assert!(!settings.ass_help);
+        assert!(!settings.allow_downgrade);
+        assert!(!settings.push_to_pc);
+        assert!(!settings.push_to_pc_delete);
+        assert!(!settings.clear_input);
+        assert!(!settings.clear_output);
+        assert_eq!(settings.push_path, "/sdcard/");
+        assert_eq!(settings.theme_num, 3);
+        assert_eq!(settings.start_page, 0);
     }
 }
