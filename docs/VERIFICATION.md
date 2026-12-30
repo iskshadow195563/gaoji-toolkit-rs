@@ -123,6 +123,12 @@ cargo build --release --locked
 
 在 GitHub 遠端 `main` 的乾淨 clone（v0.4.0，commit `82de608`）上實際執行：`cargo test --locked` → 40 個單元測試 + 25 個假 adb 整合測試 + 1 個 APK fixture 測試全部通過（66 passed, 0 failed）；`cargo build --release --locked` → Finished release，產物 `target/release/gaoji-toolkit.exe` 4,699,136 bytes。完整紀錄見本機 `target/evidence/clean-v040.txt`。
 
+### v0.4.0 Release
+
+- Release 頁：https://github.com/iskshadow195563/gaoji-toolkit-rs/releases/tag/v0.4.0
+- 產物：`gaoji-toolkit-v0.4.0-windows-x64.zip`（5,738,168 bytes；SHA-256 `0a1404bfb72a618de40a6440b1f627ca0d521b382deb6328b53b005370058284`）
+- 內含預設 glow `gaoji-toolkit.exe` 與可選 wgpu `gaoji-toolkit-wgpu.exe`，及 README／LICENSE／VERIFICATION。
+
 ## 5. GitHub Actions 排程狀況（2026-12-31）
 
 - 倉庫 Actions 已啟用（`gh api repos/.../actions/permissions` → `{"enabled":true,"allowed_actions":"all"}`）；workflow `build` 狀態 active。

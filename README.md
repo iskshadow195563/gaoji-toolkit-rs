@@ -85,6 +85,7 @@ Rust 版的對應設計：
 - 需要 `adb.exe`：放在 exe 同目錄、或 PATH、或 Android SDK 的 `platform-tools`（`ANDROID_HOME`、`%LOCALAPPDATA%\Android\Sdk\platform-tools`），也可在「設定」手動指定。
 - 手機開啟「開發者選項 → USB 偵錯」，接線後在手機允許偵錯金鑰。
 - 從 GitHub Releases 下載 `gaoji-toolkit.exe` 直接執行（無需安裝）。
+- 最新 **v0.4.0**：https://github.com/iskshadow195563/gaoji-toolkit-rs/releases/tag/v0.4.0（zip 內含預設 `gaoji-toolkit.exe` 與白窗環境用的 `gaoji-toolkit-wgpu.exe`）。
 
 ### GUI 白窗時的替代渲染器
 
