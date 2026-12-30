@@ -1880,10 +1880,14 @@ impl GaojiApp {
             }
         });
         if let Some(freqs) = self.cpu_freqs.clone() {
+            let cpu_rgb = original_ops::theme_palette(self.settings.theme_num).cpu_text;
+            let cpu_color = Color32::from_rgb(cpu_rgb[0], cpu_rgb[1], cpu_rgb[2]);
             ui.horizontal_wrapped(|ui| {
                 for (i, f) in freqs.iter().enumerate() {
                     if ui
-                        .add(egui::Button::new(format!("CPU{i}: {f} MHz")))
+                        .add(egui::Button::new(
+                            RichText::new(format!("CPU{i}: {f} MHz")).color(cpu_color),
+                        ))
                         .clicked()
                     {
                         core_click = Some(i as u32);
