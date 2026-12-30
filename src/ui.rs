@@ -289,6 +289,7 @@ pub struct GaojiApp {
     battery_stats_next_secs: u64,
     battery_stats_last_tick: Option<Instant>,
     battery_stats_record_power: bool,
+    battery_power_enabling: bool,
     battery_stats_output: String,
     script_dir: PathBuf,
     script_files: Vec<String>,
@@ -537,6 +538,7 @@ impl GaojiApp {
             battery_stats_next_secs: 0,
             battery_stats_last_tick: None,
             battery_stats_record_power: false,
+            battery_power_enabling: false,
             battery_stats_output: String::new(),
             script_dir,
             script_files,
@@ -753,6 +755,7 @@ impl GaojiApp {
         self.screenshot_loading = false;
         self.battery_stats_active = false;
         self.battery_stats_loading = false;
+        self.battery_power_enabling = false;
         self.battery_stats_last_tick = None;
         self.battery_stats_output.clear();
         self.package_busy = false;
@@ -1273,6 +1276,31 @@ impl GaojiApp {
                 }
                 if self.tab == Tab::Apps {
                     self.foreground_next = Some(Instant::now() + Duration::from_secs(1));
+                }
+            }
+            Event::PowerdumperEnable { serial, result } => {
+                if self.selected_serial.as_deref() != Some(serial.as_str()) {
+                    self.battery_power_enabling = false;
+                    return;
+                }
+                self.battery_power_enabling = false;
+                match result {
+                    Ok(()) => {
+                        self.battery_stats_record_power = true;
+                        self.set_status("已启动《功率计》App，可锁屏后自动读取功率");
+                    }
+                    Err(e) if e == "APP_MISSING" => {
+                        self.battery_stats_record_power = false;
+                        self.batch_dialog = Some(BatchDialog {
+                            title: "App未安装".to_string(),
+                            message: "请先安装《功率计》App".to_string(),
+                            log_path: None,
+                        });
+                    }
+                    Err(e) => {
+                        self.battery_stats_record_power = false;
+                        self.set_error(format!("启动《功率计》App失败：{e}"));
+                    }
                 }
             }
             Event::Wireless {
@@ -2854,6 +2882,7 @@ impl GaojiApp {
         ui.separator();
         ui.label(RichText::new("自動統計（CSV：時間,電量,溫度[,功率W]）").strong());
         let mut toggle_stats = false;
+        let mut power_request: Option<Job> = None;
         ui.horizontal(|ui| {
             ui.label("間隔");
             egui::ComboBox::from_id_salt("battery_stats_interval")
@@ -2864,7 +2893,37 @@ impl GaojiApp {
                         ui.selectable_value(&mut self.battery_stats_interval_s, sec, format!("{sec}s"));
                     }
                 });
-            ui.checkbox(&mut self.battery_stats_record_power, "記錄充電功率（需 com.jamcz.powerdumper）");
+            let mut want_power = self.battery_stats_record_power;
+            let power_resp = ui.add_enabled(
+                !self.battery_power_enabling,
+                egui::Checkbox::new(
+                    &mut want_power,
+                    "記錄充電功率（需 com.jamcz.powerdumper）",
+                ),
+            );
+            if power_resp.changed() {
+                if want_power {
+                    if let Some(serial) = serial_opt.as_deref() {
+                        if !serial.contains(':') {
+                            self.battery_stats_record_power = false;
+                            self.set_error("切换连接模式：请使用无线调试连接");
+                        } else if let Some(adb) = adb_opt.clone() {
+                            self.battery_power_enabling = true;
+                            power_request = Some(Job::PowerdumperEnable {
+                                adb,
+                                serial: serial.to_string(),
+                            });
+                        }
+                    } else {
+                        self.battery_stats_record_power = false;
+                    }
+                } else {
+                    self.battery_stats_record_power = false;
+                }
+            }
+            if self.battery_power_enabling {
+                ui.spinner();
+            }
             let btn_text = if self.battery_stats_active { "停止" } else { "开始" };
             if ui.button(btn_text).clicked() {
                 toggle_stats = true;
@@ -2873,6 +2932,18 @@ impl GaojiApp {
                 ui.spinner();
             }
         });
+        if let Some(job) = power_request {
+            self.submit(job);
+        }
+        ui.label(
+            RichText::new(if self.battery_stats_record_power {
+                "时间, 电量, 温度, 功率"
+            } else {
+                "时间, 电量, 温度"
+            })
+            .small()
+            .weak(),
+        );
         if toggle_stats {
             if self.battery_stats_active {
                 self.battery_stats_active = false;

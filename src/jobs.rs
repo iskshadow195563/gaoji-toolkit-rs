@@ -139,6 +139,10 @@ pub enum Job {
         adb: String,
         serial: String,
     },
+    PowerdumperEnable {
+        adb: String,
+        serial: String,
+    },
     Wireless {
         adb: String,
         serial: String,
@@ -267,6 +271,10 @@ pub enum Event {
         serial: String,
         result: Result<(String, String), String>,
     },
+    PowerdumperEnable {
+        serial: String,
+        result: Result<(), String>,
+    },
     Wireless {
         serial: String,
         connect: bool,
@@ -344,6 +352,7 @@ pub fn job_topic(job: &Job) -> &'static str {
         Job::UninstallProbe { .. } => "uninstall_probe",
         Job::SmartUninstall { .. } => "smart_uninstall",
         Job::Foreground { .. } => "foreground",
+        Job::PowerdumperEnable { .. } => "powerdumper_enable",
         Job::Wireless { .. } => "wireless",
         Job::AdbCommand { .. } => "terminal",
         Job::ExtractApk { .. } => "extract",
@@ -710,6 +719,38 @@ pub async fn run_job(job: Job) -> Event {
         Job::Foreground { adb, serial } => {
             let result = AdbClient::new(adb).foreground_package(&serial).await;
             Event::Foreground { serial, result }
+        }
+        Job::PowerdumperEnable { adb, serial } => {
+            let result = async {
+                let client = AdbClient::new(adb);
+                let path = client
+                    .shell(&serial, "pm path com.jamcz.powerdumper", 15)
+                    .await?;
+                if !path.contains("package:") {
+                    return Err("APP_MISSING".to_string());
+                }
+                client
+                    .shell_action(&serial, "am force-stop com.jamcz.powerdumper")
+                    .await?;
+                // Original starts the activity without -s (default device).
+                let out = client
+                    .run(
+                        &[
+                            "shell",
+                            "am start -n com.jamcz.powerdumper/.MainActivity",
+                        ],
+                        20,
+                    )
+                    .await?;
+                let text = format!("{}{}", out.stdout, out.stderr);
+                if out.ok {
+                    Ok(())
+                } else {
+                    Err(text.trim().to_string())
+                }
+            }
+            .await;
+            Event::PowerdumperEnable { serial, result }
         }
         Job::Wireless {
             adb,

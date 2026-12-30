@@ -971,3 +971,37 @@ async fn smart_uninstall_routes_third_party_and_system_with_triple_warning_comma
     assert!(log.lines().any(|l| l == "-s FAKE123 uninstall com.third"), "{log}");
     assert!(log.contains("-s FAKE123 shell pm uninstall -k --user 0 com.sys"), "{log}");
 }
+
+
+#[tokio::test]
+async fn powerdumper_enable_checks_app_and_uses_original_start_command() {
+    let h = Harness::new(
+        vec![
+            rule("pm path com.jamcz.powerdumper", "package:/data/app/powerdumper/base.apk\r\n"),
+            rule("am force-stop com.jamcz.powerdumper", ""),
+            rule("am start -n com.jamcz.powerdumper", "Starting: Intent { cmp=com.jamcz.powerdumper/.MainActivity }\r\n"),
+        ],
+        json!({}),
+    );
+    let ev = run_job(Job::PowerdumperEnable {
+        adb: h.exe.display().to_string(),
+        serial: "192.168.1.50:5555".to_string(),
+    })
+    .await;
+    assert!(matches!(ev, Event::PowerdumperEnable { result: Ok(()), .. }));
+    let log = h.log_text();
+    assert!(log.contains("-s 192.168.1.50:5555 shell pm path com.jamcz.powerdumper"), "{log}");
+    assert!(log.contains("-s 192.168.1.50:5555 shell am force-stop com.jamcz.powerdumper"), "{log}");
+    assert!(log.lines().any(|l| l == "shell am start -n com.jamcz.powerdumper/.MainActivity"), "{log}");
+
+    let missing = Harness::new(vec![], json!({}));
+    let ev = run_job(Job::PowerdumperEnable {
+        adb: missing.exe.display().to_string(),
+        serial: "192.168.1.50:5555".to_string(),
+    })
+    .await;
+    match ev {
+        Event::PowerdumperEnable { result: Err(e), .. } => assert_eq!(e, "APP_MISSING"),
+        other => panic!("unexpected powerdumper event: {other:?}"),
+    }
+}

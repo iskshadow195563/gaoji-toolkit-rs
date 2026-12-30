@@ -32,7 +32,7 @@ Rust 版的對應設計：
 - **原版批次與檔案流程**：Google 18 套件全選／批次啟用／禁用；前景套件／Activity 每秒輪詢與「自动填充」；原生多選 APK 安裝（關閉降級時不加 `-r`，開啟時 `-r -d`，SDK>33 加 `--bypass-low-target-sdk-block`）；多檔推送（`push`）、逐檔結果摘要與 `Log\file.txt`。
 - **顯示與系統**：讀取與套用解析度（`wm size`）、密度 DPI／dp 換算（`round(width*160/dp)`，顯示最小寬度 dp）、字體縮放、三種動畫縮放、螢幕逾時；解析度／密度有確認與重置。原版按鍵模擬（主頁／返回／多任務／鎖屏左鍵電源右鍵關機選單／靜音 164／音量）與手機端 `screencap -p /sdcard/<time>.png` 截屏，可設定推送到 `Screenshots`、推送後刪除，右鍵開資料夾。
 - **電池**：電量、狀態、電源、溫度、電壓；可模擬電量、溫度、AC／USB／無線充電、非充電（`dumpsys battery set ...`），可一鍵重置。
-- **電池自動統計**：可選 1/3/5/10/30/60 秒間隔，輸出 CSV `時間,電量,溫度[,功率W]`；可選記錄 `com.jamcz.powerdumper` 充電功率，失敗記 N/A；按鈕開始／停止，離線或錯誤自動停止。
+- **電池自動統計**：可選 1/3/5/10/30/60 秒間隔，輸出 CSV `時間,電量,溫度[,功率W]`；勾選功率前檢查 `com.jamcz.powerdumper` 是否安裝與目前是否無線 ADB（原版限制），成功後先 `am force-stop` 再以原版不帶 `-s` 的 `am start -n` 啟動功率計 App；表頭依是否記錄功率切為「时间, 电量, 温度」或「时间, 电量, 温度, 功率」；按鈕開始／停止，離線或錯誤自動停止。
 - **系統介面**：隱藏狀態欄圖示（聲音／電池／時間／信號／無線／鬧鐘／NFC／耳機／投射／飛行／藍牙／定位）、顯秒、隱藏左下角旋轉提示、沉浸導航欄／狀態欄／同時沉浸／全部恢復（可指定套件）、快捷設定圖示數量、圓角內容邊距、去除 WiFi 的 x／！。
 - **ADB 終端**：可輸入完整 `adb` 命令（`adb devices`、`adb -s ... shell ...` 等）直接執行主機 adb；未以 `adb` 開頭時自動視為 `adb shell` 指令；可設定執行前清空輸出／執行後清空輸入。
 - **軟體設定擴充**：允許降級安裝（`install -r -d`）、ADB 終端清空選項、預設啟動頁選擇。
@@ -57,6 +57,7 @@ Rust 版的對應設計：
 - 應用管理的「卸载」按鈕改為原版分流：`pm list package -3`／`-s` 判斷第三方／系統／不存在；系統套件顯示三個原版警告，完全同意後才執行 `pm uninstall -k --user 0`，第三方用 `adb uninstall`。
 - 分頁恢復為原版 10 頁順序（設備概覽、應用管理、顯示與系統、系統介面、電池、無級調節、控机脚本、ADB 終端、設定、關於）；Rust 額外的 `exec-out` 截圖預覽移到顯示控制內的「進階截圖預覽」視窗，不再佔用原版分頁。
 - 首頁硬體資訊補齊：`ro.product.odm.name`、`/sys/devices/soc0/serial_number`、`uname -r`、`/proc/uptime`、`ls /dev/block` 的 UFS/eMMC 判斷，皆以並行 adb 查詢取得，失敗不影響其他概覽欄位。
+- 電池自動統計的充電功率開關改為原版流程：必須使用無線 ADB、檢查 powerdumper App 是否安裝、啟動 App、失敗顯示「App未安装／请先安装《功率计》App」並恢復未勾選。
 - 本版仍在補齊原版 1:1 功能中；完整設定項（主題循環、CPU 間隔）、顯示控制 dp 換算／手機端截屏、應用圖示／中文名稱等尚在進行。
 
 ## v0.3.1 修正
@@ -96,7 +97,7 @@ cargo run -- --diagnose
 cargo run -- --selftest-device
 ```
 
-`cargo test` 包含 36 個單元測試與 23 個假 adb 整合測試（原版模板／片段精確字串、選區取代、ScriptStore、操作歷史、Google 18 項、前景解析、無線 ADB、安裝／推送批次、降級與 bypass 旗標、版本提取、軟體資訊、卸載鎖 service call、智能卸載分流、無級調節換算、DPI／dp 換算、五組主題色表、原版 10 分頁順序、硬體資訊解析（開機時間／UFS）、手機截屏 pull/rm、命令建構、逾時、UTF-8 截尾、在線裝置判斷等）。假 adb 由 `src/bin/fake-adb.rs` 編譯，只作為測試替身，不會進入 Release 的 `gaoji-toolkit.exe`。
+`cargo test` 包含 36 個單元測試與 24 個假 adb 整合測試（原版模板／片段精確字串、選區取代、ScriptStore、操作歷史、Google 18 項、前景解析、無線 ADB、安裝／推送批次、降級與 bypass 旗標、版本提取、軟體資訊、卸載鎖 service call、智能卸載分流、powerdumper 啟動檢查、無級調節換算、DPI／dp 換算、五組主題色表、原版 10 分頁順序、硬體資訊解析（開機時間／UFS）、手機截屏 pull/rm、命令建構、逾時、UTF-8 截尾、在線裝置判斷等）。假 adb 由 `src/bin/fake-adb.rs` 編譯，只作為測試替身，不會進入 Release 的 `gaoji-toolkit.exe`。
 
 需求：Rust 1.80+（本專案以 1.98 編譯）。Windows 上用 MSVC 或 GNU 工具鏈皆可；GitHub Actions 使用 `windows-latest` 預設 MSVC。
 
