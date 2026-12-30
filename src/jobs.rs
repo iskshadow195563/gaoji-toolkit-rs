@@ -818,14 +818,7 @@ pub async fn run_job(job: Job) -> Event {
                         .get_application_label()
                         .filter(|v| !v.trim().is_empty())
                         .unwrap_or_else(|| pkg.clone());
-                    let icon_png = apk.get_application_icon().and_then(|icon| {
-                        let lower = icon.to_lowercase();
-                        if lower.ends_with(".png") || lower.ends_with(".webp") {
-                            apk.read(&icon).ok().map(|(bytes, _)| bytes)
-                        } else {
-                            None
-                        }
-                    });
+                    let icon_png = crate::app_icon::icon_bytes_from_apk(&apk);
                     Ok(AppMeta { label, icon_png })
                 })();
                 let _ = std::fs::remove_file(&path);

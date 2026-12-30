@@ -1,4 +1,5 @@
 pub mod adb;
+pub mod app_icon;
 pub mod file_dialog;
 pub mod jobs;
 pub mod local_time;

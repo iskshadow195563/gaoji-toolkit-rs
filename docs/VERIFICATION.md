@@ -9,7 +9,7 @@
 cargo test --locked
 ```
 
-結果：**38 個單元測試 + 25 個假 adb 整合測試 + 1 個 APK fixture 整合測試全部通過（64 passed, 0 failed）**。
+結果：**40 個單元測試 + 25 個假 adb 整合測試 + 1 個 APK fixture 整合測試全部通過（66 passed, 0 failed）**。
 
 - 單元測試：`adb.rs` 命令建構確認不經 `cmd.exe`、CPU 頻率 kHz→MHz 換算、明確不存在的自訂 adb 路徑被拒絕、套件名稱驗證；`model.rs` 裝置／getprop／電池（忽略 Max charging voltage）／wm override／套件解析、螢幕逾時 `2147483647 ms` →「永不（系統最大值）」、未知逾時 `None`、`trim_output_tail` 多位元組中文截尾保持合法 UTF-8；`jobs.rs` 的 `RequestTracker` 世代過濾（只接受每主題最新請求、切換裝置時丟棄所有裝置主題、adb 失效時全部失效）；`ui.rs` 的 `RetryLatch`／`auto_load_needed` 失敗鎖定（手動重試或重新進入分頁才解除）與在線裝置判斷（offline／unauthorized／不存在 → 不可操作）。
 - 假 adb 整合測試（`tests/adb_integration.rs`，使用 `src/bin/fake-adb.rs`）：
@@ -98,7 +98,7 @@ SELFTEST_DEVICE: PASS
     - 首頁硬體資訊：假 adb 驗證 ODM `husky_odm`、主板 ID `0xABC123`、內核 `5.15.104-android14`、`/proc/uptime` 90061.20 秒 → 1天1時1分、`/dev/block` 含 `sda` → UFS；單元測試 `parse_uptime_seconds`、`format_uptime`、`flash_type_from_blocks`。
     - 電池功率計：假 adb 驗證 `pm path com.jamcz.powerdumper`、`-s <wifi-serial> shell am force-stop`，以及原版無 `-s` 的 `shell am start -n com.jamcz.powerdumper/.MainActivity`；App 不存在回傳 `APP_MISSING`，UI 恢復未勾選並顯示「App未安装／请先安装《功率计》App」；非無線 serial 直接拒絕並提示切換無線偵錯。
     - 一次性提示：`is_xiaomi_brand` 覆蓋 Redmi／Xiaomi／BlackShark 與非小米品牌單元測試；首次讀到裝置資訊時顯示 MIUI/HyperOS USB 安全設定提醒並持久化 `miSafeDebug`；啟動 10 秒計時（只請求必要重繪）顯示永久免費提示，按鈕開啟 `https://www.jamcz.com` 與 `https://space.bilibili.com/251013709`，寫入 `showAlwaysFreeDiag=false`。
-    - 應用名稱／圖示：`tests/apk_metadata.rs` 以 `apk-info` crate 的 Apache-2.0 `clean.apk` fixture 解析出 `application label = "Tiny App for CTS"`；假 adb 測試 `Job::AppMetadata` 透過 `pm path` + `pull` 複製 fixture 到快取、解析 label、刪除暫存 APK；真機 `--selftest-device` 對 `com.android.shell` 成功輸出 `app metadata: label=Shell icon_bytes=0`（此系統 App 圖示為 adaptive XML，非 PNG/WebP）。
+    - 應用名稱／圖示：`tests/apk_metadata.rs` 以 `apk-info` crate 的 Apache-2.0 `clean.apk` fixture 解析出 `application label = "Tiny App for CTS"`；假 adb 測試 `Job::AppMetadata` 透過 `pm path` + `pull` 複製 fixture 到快取、解析 label、刪除暫存 APK；adaptive icon fallback 單元測試覆蓋最高密度 legacy mipmap 選擇與 foreground/background 排除；真機 `--selftest-device` 對 `com.android.shell` 成功輸出 `app metadata: label=Shell icon_bytes=138`（由 adaptive XML fallback 取得 legacy PNG）。
     - 設定預設：`settings_defaults_match_original_application_settings` 鎖定 `autoFill=true`、`showAndroid10=true`、`showAlwaysFreeDiag=true`、`miSafeDebug=false`、`assHelp=false`、PushToPc 系列 false、`pushFilePath=/sdcard/`、`DThemeNum=3`、`StartPageIndex=0`。
   - **GUI 視覺驗證限制（2026-12-31 04:40 之後）**：本機桌面環境此時起所有 eframe GUI（包括未修改、先前已截圖驗證的 v0.3.1 可執行檔）都只顯示白色 client area；程式仍執行 update 與前景輪詢、無 panic，DWM composition 正常、Windows 圖形驅動重置無效。屬執行環境回歸而非本批程式造成，故本批新 UI 尚未取得可用的視覺截圖；待桌面環境恢復後需補做 Apps／無級調節／首頁的 release GUI 截圖。
 
