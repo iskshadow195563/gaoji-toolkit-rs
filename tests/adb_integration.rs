@@ -1,0 +1,382 @@
+use gaoji_toolkit::adb::AdbClient;
+use gaoji_toolkit::jobs::{run_job, ActionKind, Event, Job};
+use serde_json::{json, Value};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+
+struct TempDir(PathBuf);
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+struct Harness {
+    dir: TempDir,
+    exe: PathBuf,
+    log: PathBuf,
+}
+
+fn scratch_root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("target").join("it-scratch")
+}
+
+impl Harness {
+    fn new(rules: Vec<Value>, default: Value) -> Self {
+        let dir = scratch_root().join(format!(
+            "gaoji-it-{}-{}",
+            std::process::id(),
+            NEXT_ID.fetch_add(1, Ordering::SeqCst)
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join("fake-adb.exe");
+        let built_fake = env!("CARGO_BIN_EXE_fake-adb");
+        fs::copy(built_fake, &exe).unwrap();
+        let log = dir.join("adb.log");
+        let cfg = json!({
+            "log": log.display().to_string(),
+            "rules": rules,
+            "default": default,
+        });
+        fs::write(dir.join("fake_adb.json"), serde_json::to_string(&cfg).unwrap()).unwrap();
+        Self {
+            dir: TempDir(dir),
+            exe,
+            log,
+        }
+    }
+
+    fn client(&self) -> AdbClient {
+        AdbClient::new(self.exe.display().to_string())
+    }
+
+    fn log_text(&self) -> String {
+        fs::read_to_string(&self.log).unwrap_or_default()
+    }
+
+    fn path(&self) -> &Path {
+        &self.dir.0
+    }
+}
+
+fn rule(contains: &str, stdout: &str) -> Value {
+    json!({"contains": contains, "stdout": stdout})
+}
+
+fn battery(mut extra: Vec<Value>, default: Value) -> Harness {
+    let mut rules = vec![
+        rule("devices -l", "List of devices attached\r\nFAKE123\tdevice model:Pixel_9 product:husky device:husky transport_id:1\r\n\r\n"),
+        rule("shell getprop", "[ro.product.brand]: [Google]\n[ro.product.model]: [Pixel 9]\n[ro.build.version.release]: [14]\n[ro.build.version.sdk]: [34]\n[ro.product.cpu.abi]: [arm64-v8a]\n[ro.soc.model]: [Tensor G4]\n[ro.build.display.id]: [AP4A]\n[ro.build.fingerprint]: [google/husky/husky:14/AP4A:user/release-keys]\n[ro.serialno]: [FAKE123]\n"),
+        rule("shell wm size", "Physical size: 1080x2400\r\n"),
+        rule("shell wm density", "Physical density: 440\r\n"),
+        rule(
+            "dumpsys battery",
+            "Current Battery Service state:\n  AC powered: false\n  USB powered: true\n  status: 2\n  level: 87\n  voltage: 4321\n  temperature: 300\n",
+        ),
+    ];
+    rules.append(&mut extra);
+    Harness::new(rules, default)
+}
+
+#[tokio::test]
+async fn reads_use_direct_adb_and_parse_overview() {
+    let h = battery(
+        vec![rule(
+            "scaling_cur_freq",
+            "1800000\r\n1800000\r\n2400000\r\n300000\r\n",
+        )],
+        json!({}),
+    );
+    let c = h.client();
+    let devs = c.devices().await.unwrap();
+    assert_eq!(devs.len(), 1);
+    assert_eq!(devs[0].serial, "FAKE123");
+    assert_eq!(devs[0].model.as_deref(), Some("Pixel 9"));
+    assert!(devs[0].is_online());
+
+    let ov = c.overview("FAKE123").await.unwrap();
+    assert_eq!(ov.brand, "Google");
+    assert_eq!(ov.model, "Pixel 9");
+    assert_eq!(ov.android, "14");
+    assert_eq!(ov.sdk, "34");
+    assert_eq!(ov.wm_size, "1080x2400");
+    assert_eq!(ov.wm_density, "440");
+    assert_eq!(ov.battery.level, Some(87));
+    assert_eq!(ov.battery.temperature_c, Some(30.0));
+    assert_eq!(ov.battery.voltage_v, Some(4.321));
+
+    let freqs = c.cpu_frequencies("FAKE123").await.unwrap();
+    assert_eq!(freqs, vec![1800, 1800, 2400, 300]);
+
+    let log = h.log_text();
+    let lines: Vec<&str> = log.lines().collect();
+    assert!(lines.contains(&"devices -l"), "devices args logged: {log}");
+    assert!(lines.contains(&"-s FAKE123 shell getprop"), "getprop args logged: {log}");
+    assert!(lines.contains(&"-s FAKE123 shell wm size"));
+    assert!(lines.contains(&"-s FAKE123 shell wm density"));
+    assert!(lines.contains(&"-s FAKE123 shell dumpsys battery"));
+    assert!(lines.contains(&"-s FAKE123 shell cat /sys/devices/system/cpu/cpu*/cpufreq/scaling_cur_freq"));
+    assert!(lines.iter().all(|l| !l.contains("cmd.exe") && !l.starts_with("/c")), "no cmd wrapper: {log}");
+}
+
+#[tokio::test]
+async fn cpu_frequency_table_job_reports_core_and_serial() {
+    let h = battery(
+        vec![rule("cpu2/cpufreq/scaling_available_frequencies", "300000 1800000 2400000 \n")],
+        json!({}),
+    );
+    let ev = run_job(Job::CpuTable {
+        adb: h.exe.display().to_string(),
+        serial: "FAKE123".to_string(),
+        core: 2,
+    })
+    .await;
+    match ev {
+        Event::CpuTable { serial, core, result } => {
+            assert_eq!(serial, "FAKE123");
+            assert_eq!(core, 2);
+            assert_eq!(result.unwrap(), vec![300, 1800, 2400]);
+        }
+        other => panic!("unexpected event: {other:?}"),
+    }
+    assert!(h.log_text().contains("-s FAKE123 shell cat /sys/devices/system/cpu/cpu2/cpufreq/scaling_available_frequencies"));
+}
+
+#[tokio::test]
+async fn package_display_and_battery_writes_pass_exact_arguments() {
+    let h = Harness::new(vec![], json!({"stdout": "ok\r\n"}));
+    let adb = h.exe.display().to_string();
+    let cases: Vec<(&str, ActionKind)> = vec![
+        ("pm disable-user --user 0 com.example.app", ActionKind::Package),
+        ("pm enable com.example.app", ActionKind::Package),
+        ("pm clear com.example.app", ActionKind::Package),
+        ("pm uninstall --user 0 com.example.app", ActionKind::Package),
+        ("pm uninstall com.example.app", ActionKind::Package),
+        ("am force-stop com.example.app", ActionKind::Package),
+        ("monkey -p com.example.app -c android.intent.category.LAUNCHER 1", ActionKind::Package),
+        ("wm size 720x1600", ActionKind::Display),
+        ("wm density 320", ActionKind::Display),
+        ("settings put system font_scale 1.15", ActionKind::Display),
+        ("dumpsys battery set level 42", ActionKind::Battery),
+        ("dumpsys battery set temp 350", ActionKind::Battery),
+        ("dumpsys battery reset", ActionKind::Battery),
+    ];
+    for (cmd, kind) in &cases {
+        let ev = run_job(Job::Shell {
+            adb: adb.clone(),
+            serial: "FAKE123".to_string(),
+            cmd: cmd.to_string(),
+            kind: *kind,
+            label: "test".to_string(),
+        })
+        .await;
+        match ev {
+            Event::Action { serial, label, result, .. } => {
+                assert_eq!(serial, "FAKE123");
+                assert_eq!(label, "test");
+                assert_eq!(result.unwrap(), "ok");
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+    }
+    let log = h.log_text();
+    for (cmd, _) in &cases {
+        let expected = format!("-s FAKE123 shell {cmd}");
+        assert!(log.lines().any(|l| l == expected), "missing exact args: {expected}\n{log}");
+    }
+}
+
+#[tokio::test]
+async fn failed_write_propagates_stderr_and_nonzero_exit() {
+    let h = battery(
+        vec![],
+        json!({"stdout": "Failure [DELETE_FAILED_DEVICE_POLICY_MANAGER]\r\n", "exit": 1}),
+    );
+    let ev = run_job(Job::Shell {
+        adb: h.exe.display().to_string(),
+        serial: "FAKE123".to_string(),
+        cmd: "pm uninstall com.example.app".to_string(),
+        kind: ActionKind::Package,
+        label: "卸載".to_string(),
+    })
+    .await;
+    match ev {
+        Event::Action { result: Err(e), .. } => {
+            assert!(e.contains("DELETE_FAILED_DEVICE_POLICY_MANAGER"), "err was: {e}");
+        }
+        other => panic!("expected error event, got: {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn install_and_extract_apk_use_expected_arguments() {
+    let h = battery(
+        vec![
+            rule("install", "Performing Streamed Install\r\nSuccess\r\n"),
+            rule("pm path com.example.app", "package:/data/app/com.example/base.apk\r\n"),
+            rule("pull", "1 file pulled, 0 skipped.\r\n"),
+        ],
+        json!({"stdout": "unexpected\r\n"}),
+    );
+    let adb = h.exe.display().to_string();
+    let ev = run_job(Job::Install {
+        adb: adb.clone(),
+        serial: "FAKE123".to_string(),
+        path: r"C:\tmp\app.apk".to_string(),
+    })
+    .await;
+    match ev {
+        Event::Install { serial, result } => {
+            assert_eq!(serial, "FAKE123");
+            assert_eq!(result.unwrap(), "安裝成功");
+        }
+        other => panic!("unexpected event: {other:?}"),
+    }
+
+    let dest_dir = h.path().join("out").join("apk");
+    let ev = run_job(Job::ExtractApk {
+        adb: adb.clone(),
+        serial: "FAKE123".to_string(),
+        pkg: "com.example.app".to_string(),
+        dest_dir: dest_dir.display().to_string(),
+    })
+    .await;
+    let expected_dest = dest_dir.join("com.example.app.apk").display().to_string();
+    match ev {
+        Event::ExtractApk { serial, pkg, dest, result } => {
+            assert_eq!(serial, "FAKE123");
+            assert_eq!(pkg, "com.example.app");
+            assert_eq!(dest, expected_dest);
+            assert!(result.unwrap().contains("已提取到"));
+        }
+        other => panic!("unexpected event: {other:?}"),
+    }
+    let log = h.log_text();
+    assert!(log.contains("-s FAKE123 install -r C:\\tmp\\app.apk"), "{log}");
+    assert!(log.contains("-s FAKE123 shell pm path com.example.app"), "{log}");
+    assert!(
+        log.contains(&format!("-s FAKE123 pull /data/app/com.example/base.apk {expected_dest}")),
+        "{log}"
+    );
+}
+
+#[tokio::test]
+async fn failed_install_is_reported_and_bad_package_is_rejected_before_pm_path() {
+    let h = battery(
+        vec![],
+        json!({"stdout": "Failure [INSTALL_FAILED_INVALID_APK]\r\n", "exit": 1}),
+    );
+    let adb = h.exe.display().to_string();
+    let ev = run_job(Job::Install {
+        adb: adb.clone(),
+        serial: "FAKE123".to_string(),
+        path: "bad.apk".to_string(),
+    })
+    .await;
+    match ev {
+        Event::Install { result: Err(e), .. } => assert!(e.contains("INSTALL_FAILED_INVALID_APK")),
+        other => panic!("expected failed install, got {other:?}"),
+    }
+    let c = h.client();
+    let err = c
+        .extract_apk("FAKE123", "../evil", &h.path().join("evil.apk").display().to_string())
+        .await
+        .unwrap_err();
+    assert!(err.contains("套件名稱不合法"));
+    assert!(!h.log_text().contains("pm path"));
+}
+
+#[tokio::test]
+async fn screenshot_job_writes_png_and_decodes_rgba() {
+    let png_path = scratch_root().join(format!("gaoji-fake-shot-{}.png", std::process::id()));
+    fs::create_dir_all(scratch_root()).unwrap();
+    let img = image::RgbaImage::from_pixel(2, 3, image::Rgba([10, 20, 30, 255]));
+    img.save(&png_path).unwrap();
+    let h = battery(
+        vec![json!({"contains": "screencap", "stdout_file": png_path.display().to_string()})],
+        json!({}),
+    );
+    let dest = h.path().join("out").join("shot.png");
+    let ev = run_job(Job::Screenshot {
+        adb: h.exe.display().to_string(),
+        serial: "FAKE123".to_string(),
+        dest: dest.display().to_string(),
+    })
+    .await;
+    match ev {
+        Event::Screenshot { serial, dest: got_dest, result } => {
+            assert_eq!(serial, "FAKE123");
+            assert_eq!(got_dest, dest.display().to_string());
+            let (w, hh, rgba) = result.unwrap();
+            assert_eq!((w, hh), (2, 3));
+            assert_eq!(&rgba[0..4], &[10, 20, 30, 255]);
+        }
+        other => panic!("unexpected event: {other:?}"),
+    }
+    let written = fs::read(&dest).unwrap();
+    assert!(written.starts_with(&[0x89, b'P', b'N', b'G']));
+    assert!(h.log_text().contains("-s FAKE123 exec-out screencap -p"));
+    let _ = fs::remove_file(&png_path);
+}
+
+#[tokio::test]
+async fn reboot_job_passes_mode_and_serial() {
+    let h = battery(vec![], json!({}));
+    let adb = h.exe.display().to_string();
+    for mode in ["recovery", ""] {
+        let ev = run_job(Job::Reboot {
+            adb: adb.clone(),
+            serial: "FAKE123".to_string(),
+            mode: mode.to_string(),
+        })
+        .await;
+        match ev {
+            Event::Reboot { serial, result } => {
+                assert_eq!(serial, "FAKE123");
+                assert!(result.is_ok());
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+    }
+    let log = h.log_text();
+    assert!(log.lines().any(|l| l == "-s FAKE123 reboot recovery"), "{log}");
+    assert!(log.lines().any(|l| l == "-s FAKE123 reboot"), "{log}");
+}
+
+#[tokio::test]
+async fn timeout_kills_child_and_never_reaches_marker() {
+    let marker = scratch_root().join(format!("gaoji-fake-marker-{}.txt", std::process::id()));
+    fs::create_dir_all(scratch_root()).unwrap();
+    let _ = fs::remove_file(&marker);
+    let h = battery(
+        vec![],
+        json!({
+            "delay_ms": 1500,
+            "marker_after_delay": marker.display().to_string(),
+            "stdout": "should not arrive\r\n"
+        }),
+    );
+    let c = h.client();
+    let start = Instant::now();
+    let res = c.run(&["-s", "FAKE123", "shell", "sleep"], 1).await;
+    let elapsed = start.elapsed();
+    assert!(res.is_err(), "timeout must be an error");
+    assert!(res.unwrap_err().contains("逾時"));
+    assert!(elapsed >= Duration::from_millis(900), "too early: {elapsed:?}");
+    assert!(elapsed < Duration::from_millis(2500), "timeout took too long: {elapsed:?}");
+    std::thread::sleep(Duration::from_millis(900));
+    assert!(!marker.exists(), "child kept running after timeout; marker was written");
+    assert!(h.log_text().contains("-s FAKE123 shell sleep"));
+    let _ = fs::remove_file(&marker);
+}
+
+#[tokio::test]
+async fn missing_fake_adb_binary_is_an_error_not_silence() {
+    let c = AdbClient::new("Z:\\definitely-missing\\adb.exe");
+    let err = c.devices().await.unwrap_err();
+    assert!(err.contains("無法執行 adb"), "unexpected error: {err}");
+}

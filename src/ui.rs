@@ -1,5 +1,5 @@
-use crate::adb::{detect_adb, PackageFilter};
-use crate::jobs::{run_job, ActionKind, Event, Job};
+use crate::adb::{detect_adb, resolve_adb_setting, PackageFilter};
+use crate::jobs::{job_topic, run_request, ActionKind, Event, Job, Request, RequestTracker, Response};
 use crate::model::{Device, DeviceOverview, DisplayState};
 use eframe::egui::{self, Color32, RichText};
 use serde::{Deserialize, Serialize};
@@ -80,8 +80,9 @@ struct ConfirmRequest {
 
 pub struct GaojiApp {
     settings: Settings,
-    job_tx: tokio::sync::mpsc::UnboundedSender<Job>,
-    ev_rx: Receiver<Event>,
+    job_tx: tokio::sync::mpsc::UnboundedSender<Request>,
+    ev_rx: Receiver<Response>,
+    tracker: RequestTracker,
     pending: usize,
     status: String,
     status_err: bool,
@@ -93,6 +94,10 @@ pub struct GaojiApp {
     tab: Tab,
     overview: Option<DeviceOverview>,
     overview_loading: bool,
+    cpu_freqs: Option<Vec<u32>>,
+    cpu_loading: bool,
+    cpu_table: Option<(u32, Vec<u32>)>,
+    cpu_table_loading: bool,
     display: Option<DisplayState>,
     display_loading: bool,
     size_input: String,
@@ -122,9 +127,9 @@ pub struct GaojiApp {
     confirm: Option<ConfirmRequest>,
 }
 
-fn spawn_worker(ctx: &egui::Context) -> (tokio::sync::mpsc::UnboundedSender<Job>, Receiver<Event>) {
-    let (job_tx, mut job_rx) = tokio::sync::mpsc::unbounded_channel::<Job>();
-    let (ev_tx, ev_rx) = std::sync::mpsc::channel::<Event>();
+fn spawn_worker(ctx: &egui::Context) -> (tokio::sync::mpsc::UnboundedSender<Request>, Receiver<Response>) {
+    let (job_tx, mut job_rx) = tokio::sync::mpsc::unbounded_channel::<Request>();
+    let (ev_tx, ev_rx) = std::sync::mpsc::channel::<Response>();
     let egui_ctx = ctx.clone();
     std::thread::Builder::new()
         .name("gaoji-adb-worker".into())
@@ -145,8 +150,8 @@ fn spawn_worker(ctx: &egui::Context) -> (tokio::sync::mpsc::UnboundedSender<Job>
                     let tx = ev_tx.clone();
                     let ctx = egui_ctx.clone();
                     tokio::spawn(async move {
-                        let ev = run_job(job).await;
-                        let _ = tx.send(ev);
+                        let resp = run_request(job).await;
+                        let _ = tx.send(resp);
                         ctx.request_repaint();
                     });
                 }
@@ -195,7 +200,7 @@ impl GaojiApp {
         });
         let (job_tx, ev_rx) = spawn_worker(&cc.egui_ctx);
         let adb_input = settings.adb_path.clone();
-        let adb_resolved = detect_adb(&adb_input);
+        let adb_resolved = resolve_adb_setting(&adb_input).ok();
         let exe_dir = std::env::current_exe()
             .ok()
             .and_then(|p| p.parent().map(|p| p.to_path_buf()))
@@ -206,6 +211,7 @@ impl GaojiApp {
             settings,
             job_tx,
             ev_rx,
+            tracker: RequestTracker::default(),
             pending: 0,
             status: "就緒".to_string(),
             status_err: false,
@@ -217,6 +223,10 @@ impl GaojiApp {
             tab: Tab::Overview,
             overview: None,
             overview_loading: false,
+            cpu_freqs: None,
+            cpu_loading: false,
+            cpu_table: None,
+            cpu_table_loading: false,
             display: None,
             display_loading: false,
             size_input: String::new(),
@@ -263,15 +273,25 @@ impl GaojiApp {
     }
 
     fn submit(&mut self, job: Job) {
-        if self.job_tx.send(job).is_ok() {
+        let topic = job_topic(&job);
+        let id = self.tracker.issue(topic);
+        if self.job_tx.send(Request { id, topic, job }).is_ok() {
             self.pending += 1;
         } else {
             self.set_error("背景工作執行緒已停止");
         }
     }
 
+    fn can_operate(&self) -> bool {
+        self.adb_resolved.is_some() && self.selected_serial.is_some()
+    }
+
     fn refresh_devices(&mut self) {
         let Some(adb) = self.adb_resolved.clone() else {
+            self.devices.clear();
+            self.devices_loading = false;
+            self.selected_serial = None;
+            self.reset_device_data();
             self.set_error("找不到 adb.exe，請到「設定」指定 adb 路徑");
             return;
         };
@@ -308,9 +328,32 @@ impl GaojiApp {
         });
     }
 
+    fn load_cpu_freq(&mut self) {
+        let (Some(adb), Some(serial)) = (self.adb_resolved.clone(), self.selected_serial.clone()) else {
+            return;
+        };
+        self.cpu_loading = true;
+        self.cpu_table = None;
+        self.submit(Job::Cpu { adb, serial });
+    }
+
+    fn load_cpu_table(&mut self, core: u32) {
+        let (Some(adb), Some(serial)) = (self.adb_resolved.clone(), self.selected_serial.clone()) else {
+            return;
+        };
+        self.cpu_table_loading = true;
+        self.cpu_table = None;
+        self.submit(Job::CpuTable { adb, serial, core });
+    }
+
     fn reset_device_data(&mut self) {
+        self.tracker.invalidate_device_topics();
         self.overview = None;
         self.overview_loading = false;
+        self.cpu_freqs = None;
+        self.cpu_loading = false;
+        self.cpu_table = None;
+        self.cpu_table_loading = false;
         self.display = None;
         self.display_loading = false;
         self.packages.clear();
@@ -349,8 +392,15 @@ impl GaojiApp {
         }
     }
 
-    fn handle_event(&mut self, ctx: &egui::Context, ev: Event) {
+    fn handle_response(&mut self, ctx: &egui::Context, resp: Response) {
         self.pending = self.pending.saturating_sub(1);
+        if !self.tracker.accept(resp.topic, resp.id) {
+            return; // stale response from an older request or a previous device
+        }
+        self.handle_event(ctx, resp.event);
+    }
+
+    fn handle_event(&mut self, ctx: &egui::Context, ev: Event) {
         match ev {
             Event::Devices(result) => {
                 self.devices_loading = false;
@@ -395,6 +445,30 @@ impl GaojiApp {
                     }
                 }
             }
+            Event::Cpu { serial, result } => {
+                if self.selected_serial.as_deref() == Some(serial.as_str()) {
+                    self.cpu_loading = false;
+                    match result {
+                        Ok(freqs) => self.cpu_freqs = Some(freqs),
+                        Err(e) => {
+                            self.cpu_freqs = None;
+                            self.set_error(format!("讀取 CPU 頻率失敗：{e}"));
+                        }
+                    }
+                }
+            }
+            Event::CpuTable { serial, core, result } => {
+                if self.selected_serial.as_deref() == Some(serial.as_str()) {
+                    self.cpu_table_loading = false;
+                    match result {
+                        Ok(table) => self.cpu_table = Some((core, table)),
+                        Err(e) => {
+                            self.cpu_table = None;
+                            self.set_error(format!("讀取 CPU{core} 頻率表失敗：{e}"));
+                        }
+                    }
+                }
+            }
             Event::Display { serial, result } => {
                 if self.selected_serial.as_deref() == Some(serial.as_str()) {
                     self.display_loading = false;
@@ -427,7 +501,11 @@ impl GaojiApp {
                     }
                 }
             }
-            Event::Action { kind, label, result } => match result {
+            Event::Action { serial, kind, label, result } => {
+                if self.selected_serial.as_deref() != Some(serial.as_str()) {
+                    return;
+                }
+                match result {
                 Ok(out) => {
                     let msg = if out.trim().is_empty() { "完成".to_string() } else { out.trim().to_string() };
                     match kind {
@@ -462,20 +540,34 @@ impl GaojiApp {
                     }
                     self.set_error(format!("{label} 失敗：{e}"));
                 }
-            },
-            Event::Install(result) => match result {
-                Ok(msg) => {
-                    self.set_status(format!("安裝：{msg}"));
-                    self.load_packages();
-                    self.load_overview();
                 }
-                Err(e) => self.set_error(format!("安裝失敗：{e}")),
-            },
-            Event::ExtractApk { pkg, dest, result } => match result {
-                Ok(msg) => self.set_status(format!("{pkg}：{msg}（{dest}）")),
-                Err(e) => self.set_error(format!("提取 {pkg} 失敗：{e}")),
-            },
-            Event::Screenshot { dest, result } => {
+            }
+            Event::Install { serial, result } => {
+                if self.selected_serial.as_deref() != Some(serial.as_str()) {
+                    return;
+                }
+                match result {
+                    Ok(msg) => {
+                        self.set_status(format!("安裝：{msg}"));
+                        self.load_packages();
+                        self.load_overview();
+                    }
+                    Err(e) => self.set_error(format!("安裝失敗：{e}")),
+                }
+            }
+            Event::ExtractApk { serial, pkg, dest, result } => {
+                if self.selected_serial.as_deref() != Some(serial.as_str()) {
+                    return;
+                }
+                match result {
+                    Ok(msg) => self.set_status(format!("{pkg}：{msg}（{dest}）")),
+                    Err(e) => self.set_error(format!("提取 {pkg} 失敗：{e}")),
+                }
+            }
+            Event::Screenshot { serial, dest, result } => {
+                if self.selected_serial.as_deref() != Some(serial.as_str()) {
+                    return;
+                }
                 self.screenshot_loading = false;
                 match result {
                     Ok((w, h, rgba)) => {
@@ -488,10 +580,15 @@ impl GaojiApp {
                     Err(e) => self.set_error(format!("截圖失敗：{e}")),
                 }
             }
-            Event::Reboot(result) => match result {
-                Ok(msg) => self.set_status(msg),
-                Err(e) => self.set_error(format!("重啟指令失敗：{e}")),
-            },
+            Event::Reboot { serial, result } => {
+                if self.selected_serial.as_deref() != Some(serial.as_str()) {
+                    return;
+                }
+                match result {
+                    Ok(msg) => self.set_status(msg),
+                    Err(e) => self.set_error(format!("重啟指令失敗：{e}")),
+                }
+            }
         }
     }
 
@@ -644,6 +741,8 @@ impl GaojiApp {
 
     fn ui_overview(&mut self, ui: &mut egui::Ui) {
         let mut refresh = false;
+        let mut load_cpu = false;
+        let mut core_click: Option<u32> = None;
         ui.horizontal(|ui| {
             ui.heading("設備概覽");
             if ui.button("重新整理").clicked() {
@@ -703,9 +802,55 @@ impl GaojiApp {
         });
 
         ui.add_space(12.0);
+        ui.separator();
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("CPU 頻率（按需讀取，不常駐輪詢）").strong());
+            if ui
+                .add_enabled(self.can_operate(), egui::Button::new("讀取 CPU 頻率"))
+                .clicked()
+            {
+                load_cpu = true;
+            }
+            if self.cpu_loading {
+                ui.spinner();
+            }
+            if self.cpu_table_loading {
+                ui.label("讀取頻率表…");
+            }
+        });
+        if let Some(freqs) = self.cpu_freqs.clone() {
+            ui.horizontal_wrapped(|ui| {
+                for (i, f) in freqs.iter().enumerate() {
+                    if ui
+                        .add(egui::Button::new(format!("CPU{i}: {f} MHz")))
+                        .clicked()
+                    {
+                        core_click = Some(i as u32);
+                    }
+                }
+            });
+            if let Some((core, table)) = &self.cpu_table {
+                let list = table
+                    .iter()
+                    .map(|v| v.to_string())
+                    .collect::<Vec<_>>()
+                    .join(" / ");
+                ui.label(format!("CPU{core} 可用頻率 (MHz)：{list}"));
+            }
+        } else {
+            ui.label("按「讀取 CPU 頻率」顯示各核心目前頻率；點擊核心按鈕可查看可用頻率表。");
+        }
+        if load_cpu {
+            self.load_cpu_freq();
+        }
+        if let Some(core) = core_click {
+            self.load_cpu_table(core);
+        }
+
+        ui.add_space(12.0);
         ui.label(RichText::new("快速操作").strong());
         ui.horizontal_wrapped(|ui| {
-            let can = self.selected_serial.is_some();
+            let can = self.can_operate();
             if ui.add_enabled(can, egui::Button::new("重啟系統")).clicked() {
                 self.ask_reboot("確定要重啟手機嗎？", "");
             }
@@ -744,8 +889,8 @@ impl GaojiApp {
         let mut install_clicked = false;
 
         ui.heading("應用管理");
-        if serial_opt.is_none() {
-            ui.label("請先連接裝置。");
+        if serial_opt.is_none() || adb_opt.is_none() {
+            ui.label("請先連接裝置，或到「設定」確認 adb 路徑有效。");
             return;
         }
         ui.add_space(4.0);
@@ -926,7 +1071,7 @@ impl GaojiApp {
         ui.add_space(10.0);
         ui.separator();
         ui.label(RichText::new("安裝 APK").strong());
-        let install_ready = serial_opt.is_some() && !self.install_path.trim().is_empty();
+        let install_ready = adb_opt.is_some() && serial_opt.is_some() && !self.install_path.trim().is_empty();
         ui.horizontal(|ui| {
             ui.add(
                 egui::TextEdit::singleline(&mut self.install_path)
@@ -973,8 +1118,8 @@ impl GaojiApp {
         if reload {
             self.load_display();
         }
-        if serial_opt.is_none() {
-            ui.label("請先連接裝置。");
+        if serial_opt.is_none() || adb_opt.is_none() {
+            ui.label("請先連接裝置，或到「設定」確認 adb 路徑有效。");
             return;
         }
         ui.add_space(6.0);
@@ -1104,8 +1249,8 @@ impl GaojiApp {
         if refresh {
             self.load_overview();
         }
-        if serial_opt.is_none() {
-            ui.label("請先連接裝置。");
+        if serial_opt.is_none() || adb_opt.is_none() {
+            ui.label("請先連接裝置，或到「設定」確認 adb 路徑有效。");
             return;
         }
         let bat = self.overview.as_ref().map(|o| o.battery.clone()).unwrap_or_default();
@@ -1159,13 +1304,14 @@ impl GaojiApp {
     fn ui_screenshot(&mut self, ui: &mut egui::Ui) {
         let serial_opt = self.selected_serial.clone();
         let adb_opt = self.adb_resolved.clone();
+        let can_capture = adb_opt.is_some() && serial_opt.is_some();
         let mut capture = false;
         ui.heading("截圖");
         ui.add_space(4.0);
         ui.horizontal(|ui| {
             ui.label("儲存路徑：");
             ui.add(egui::TextEdit::singleline(&mut self.screenshot_dest).desired_width(520.0));
-            if ui.add_enabled(serial_opt.is_some() && !self.screenshot_loading, egui::Button::new("擷取螢幕")).clicked() {
+            if ui.add_enabled(can_capture && !self.screenshot_loading, egui::Button::new("擷取螢幕")).clicked() {
                 capture = true;
             }
             if self.screenshot_loading {
@@ -1193,8 +1339,8 @@ impl GaojiApp {
             egui::ScrollArea::both().auto_shrink([false, false]).show(ui, |ui| {
                 ui.add(egui::Image::new(egui::load::SizedTexture::new(tex.id(), size)));
             });
-        } else if serial_opt.is_none() {
-            ui.label("請先連接裝置。");
+        } else if !can_capture {
+            ui.label("請先連接裝置，或到「設定」確認 adb 路徑有效。");
         } else {
             ui.label("按「擷取螢幕」以 `adb exec-out screencap -p` 抓取畫面（PNG）。");
         }
@@ -1203,6 +1349,7 @@ impl GaojiApp {
     fn ui_terminal(&mut self, ui: &mut egui::Ui) {
         let serial_opt = self.selected_serial.clone();
         let adb_opt = self.adb_resolved.clone();
+        let can_run = adb_opt.is_some() && serial_opt.is_some();
         let mut run = false;
         ui.heading("ADB 終端");
         ui.label(RichText::new("直接執行 adb -s <裝置> shell <指令>，輸出會顯示在下方。").weak());
@@ -1215,7 +1362,7 @@ impl GaojiApp {
                     .desired_width(620.0),
             );
             let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-            if ui.add_enabled(serial_opt.is_some() && !self.terminal_busy, egui::Button::new("執行")).clicked() || enter {
+            if ui.add_enabled(can_run && !self.terminal_busy, egui::Button::new("執行")).clicked() || enter {
                 run = true;
             }
             if ui.button("清空").clicked() {
@@ -1225,7 +1372,7 @@ impl GaojiApp {
                 ui.spinner();
             }
         });
-        if run && serial_opt.is_some() && !self.terminal_input.trim().is_empty() {
+        if run && can_run && !self.terminal_input.trim().is_empty() {
             if let (Some(adb), Some(s)) = (adb_opt, serial_opt) {
                 let cmd = self.terminal_input.trim().to_string();
                 self.terminal_busy = true;
@@ -1279,23 +1426,47 @@ impl GaojiApp {
         });
         if detect {
             self.adb_input.clear();
-            self.adb_resolved = detect_adb("");
-            match &self.adb_resolved {
-                Some(p) => self.set_status(format!("偵測到 adb：{p}")),
+            let resolved = detect_adb("");
+            self.adb_resolved = resolved.clone();
+            self.devices.clear();
+            self.selected_serial = None;
+            self.reset_device_data();
+            match &resolved {
+                Some(p) => {
+                    self.settings.adb_path.clear();
+                    let _ = save_settings(&self.settings);
+                    self.set_status(format!("偵測到 adb：{p}"));
+                }
                 None => self.set_error("找不到 adb.exe，請手動指定路徑"),
             }
-            self.settings.adb_path = self.adb_input.clone();
-            let _ = save_settings(&self.settings);
             self.refresh_devices();
         }
         if save {
-            self.settings.adb_path = self.adb_input.trim().to_string();
-            match save_settings(&self.settings) {
-                Ok(()) => self.set_status(format!("設定已儲存：{}", config_path().display())),
-                Err(e) => self.set_error(e),
+            let candidate = self.adb_input.trim().to_string();
+            match resolve_adb_setting(&candidate) {
+                Ok(path) => {
+                    self.adb_resolved = Some(path);
+                    self.settings.adb_path = candidate;
+                    match save_settings(&self.settings) {
+                        Ok(()) => self.set_status(format!("設定已儲存：{}", config_path().display())),
+                        Err(e) => self.set_error(e),
+                    }
+                    self.devices.clear();
+                    self.selected_serial = None;
+                    self.reset_device_data();
+                    self.refresh_devices();
+                }
+                Err(e) => {
+                    // Validate BEFORE persisting. Keep a previously working adb;
+                    // if there was none, make sure no stale device UI remains.
+                    self.set_error(format!("{e}；設定未儲存"));
+                    if self.adb_resolved.is_none() {
+                        self.devices.clear();
+                        self.selected_serial = None;
+                        self.reset_device_data();
+                    }
+                }
             }
-            self.adb_resolved = detect_adb(&self.adb_input);
-            self.refresh_devices();
         }
         if refresh {
             self.refresh_devices();
@@ -1317,7 +1488,7 @@ impl GaojiApp {
         ui.label("• 直接啟動 adb.exe（不經過 cmd.exe），每條命令省下一個 process。");
         ui.label("• 所有 adb 呼叫都在背景 Tokio 執行緒非同步執行，UI 執行緒不會被阻塞。");
         ui.label("• 裝置資訊用 4 條並行 adb 命令一次取完，不再有重複的 GetDeviceData 執行緒。");
-        ui.label("• 沒有常駐 CPU 頻率輪詢；所有資料只在你按「重新整理」或切到該頁時讀取。");
+        ui.label("• 沒有常駐 CPU 頻率輪詢；CPU 頻率只在按「讀取 CPU 頻率」時讀取。");
         ui.label("• 每條 adb 命令都有逾時，逾時會中止子程序。");
 
         ui.add_space(12.0);
@@ -1339,6 +1510,7 @@ impl GaojiApp {
         ui.separator();
         ui.label(RichText::new("功能").strong());
         ui.label("• 裝置資訊概覽與多裝置切換");
+        ui.label("• CPU 各核心目前頻率（按需讀取）與可用頻率表（點擊核心）");
         ui.label("• 應用程式管理：搜尋、啟動、強制停止、啟用／停用、清除資料、卸載、提取 APK、安裝 APK");
         ui.label("• 顯示設定：解析度、密度、字體縮放、動畫縮放、螢幕逾時");
         ui.label("• 電池資訊與模擬設定（可還原）");
@@ -1369,8 +1541,8 @@ fn make_shell(adb: Option<String>, serial: Option<String>, cmd: String, kind: Ac
 
 impl eframe::App for GaojiApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        while let Ok(ev) = self.ev_rx.try_recv() {
-            self.handle_event(ctx, ev);
+        while let Ok(resp) = self.ev_rx.try_recv() {
+            self.handle_response(ctx, resp);
         }
         self.maybe_load_tab();
         self.top_panel(ctx);

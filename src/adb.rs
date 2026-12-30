@@ -153,6 +153,42 @@ impl AdbClient {
         Ok(v)
     }
 
+    /// Current frequency of every online CPU core, in MHz (from
+    /// `scaling_cur_freq`, which Android reports in kHz). Read on demand only:
+    /// this replaces the original app's always-on 900 ms CpuFresher thread.
+    pub async fn cpu_frequencies(&self, serial: &str) -> Result<Vec<u32>, String> {
+        let out = self
+            .shell(
+                serial,
+                "cat /sys/devices/system/cpu/cpu*/cpufreq/scaling_cur_freq",
+                15,
+            )
+            .await?;
+        let freqs = parse_cpu_freq_mhz(&out);
+        if freqs.is_empty() {
+            Err("裝置沒有回傳任何 CPU 頻率（可能不支援 cpufreq sysfs）".to_string())
+        } else {
+            Ok(freqs)
+        }
+    }
+
+    /// Available frequency table for one CPU core, in MHz.
+    pub async fn cpu_frequency_table(&self, serial: &str, core: u32) -> Result<Vec<u32>, String> {
+        if core > 63 {
+            return Err("CPU 核心編號不合法".to_string());
+        }
+        let cmd = format!(
+            "cat /sys/devices/system/cpu/cpu{core}/cpufreq/scaling_available_frequencies"
+        );
+        let out = self.shell(serial, &cmd, 15).await?;
+        let freqs = parse_cpu_freq_mhz(&out);
+        if freqs.is_empty() {
+            Err(format!("CPU{core} 沒有回傳可用頻率表"))
+        } else {
+            Ok(freqs)
+        }
+    }
+
     pub async fn shell_action(&self, serial: &str, cmd: &str) -> Result<String, String> {
         let args = ["-s", serial, "shell", cmd];
         let out = self.run(&args, 40).await?;
@@ -233,6 +269,16 @@ impl AdbClient {
     }
 }
 
+/// Parse kHz values (one per line, or whitespace separated as returned by
+/// scaling_available_frequencies) into MHz. Non-numeric tokens are ignored.
+pub fn parse_cpu_freq_mhz(text: &str) -> Vec<u32> {
+    text.split_whitespace()
+        .filter_map(|tok| tok.parse::<u64>().ok())
+        .filter(|khz| *khz > 0)
+        .map(|khz| (khz / 1000) as u32)
+        .collect()
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PackageFilter {
     All,
@@ -310,6 +356,24 @@ pub fn detect_adb(custom: &str) -> Option<String> {
     None
 }
 
+/// Resolve the value the user typed into Settings.
+/// - empty: auto-detect (bundled exe dir, Android SDK, PATH)
+/// - non-empty: must be an existing file, or a directory containing adb.exe;
+///   do NOT silently fall back to another adb if the user's explicit path is wrong.
+pub fn resolve_adb_setting(input: &str) -> Result<String, String> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return detect_adb("").ok_or_else(|| "找不到 adb.exe，請手動指定完整路徑".to_string());
+    }
+    let p = PathBuf::from(trimmed);
+    let candidate = if p.is_dir() { p.join("adb.exe") } else { p };
+    if candidate.is_file() {
+        Ok(candidate.display().to_string())
+    } else {
+        Err(format!("指定的 adb.exe 不存在：{}", candidate.display()))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -329,5 +393,20 @@ mod tests {
         assert_eq!(PackageFilter::User.command(), "pm list packages -3");
         assert_eq!(PackageFilter::System.command(), "pm list packages -s");
         assert_eq!(PackageFilter::Disabled.command(), "pm list packages -d");
+    }
+
+    #[test]
+    fn cpu_frequencies_are_parsed_from_khz_to_mhz() {
+        let cur = "1800000\r\n1800000\r\n2400000\r\n300000\r\n";
+        assert_eq!(parse_cpu_freq_mhz(cur), vec![1800, 1800, 2400, 300]);
+        let table = "300000 1800000 2400000 3000000 \n";
+        assert_eq!(parse_cpu_freq_mhz(table), vec![300, 1800, 2400, 3000]);
+        assert!(parse_cpu_freq_mhz("cat: No such file or directory").is_empty());
+    }
+
+    #[test]
+    fn explicit_missing_adb_path_is_rejected_not_silently_replaced() {
+        let err = resolve_adb_setting(r"Z:\definitely-missing\adb.exe").unwrap_err();
+        assert!(err.contains("不存在"), "unexpected error: {err}");
     }
 }

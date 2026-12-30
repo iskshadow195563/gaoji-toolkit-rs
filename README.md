@@ -17,15 +17,17 @@ Rust 版的對應設計：
 |---|---|---|
 | adb 呼叫 | `cmd.exe /c adb` 串行阻塞 | 直接 `tokio::process::Command` 執行 `adb.exe`，逾時可中止 |
 | 裝置概覽 | 1 個 `GetDeviceData` 約 19–20 條串行命令，啟動時甚至跑 2 個 | 4 條 adb 並行（`getprop`／`wm size`／`wm density`／`dumpsys battery`），真機實測 143 ms |
-| 背景輪詢 | CpuFresher 900 ms forever | 無常駐輪詢，只在按「重新整理」或切分頁時讀取 |
+| CPU 頻率 | CpuFresher 常駐輪詢，900 ms 一次、最小化也不停 | 無常駐輪詢；按「讀取 CPU 頻率」才讀，點核心再看可用頻率表 |
+| 背景輪詢 | 其他分頁永久輪詢 | 無常駐輪詢，只在按「重新整理」或切分頁時讀取 |
 | UI 阻塞 | 多處同步 adb、`CheckForIllegalCrossThreadCalls=false` | 所有 adb 在背景 Tokio runtime，UI 只收事件 |
 | 首次可見視窗 | 0.8–1.2 s（量測副本） | 0.26 s（release、同機、真機） |
 
 > 實測環境：Windows 11、Redmi Note 10 Pro（Android 13）USB 連線、SDK adb 37.0.3。`--diagnose` 量到：概覽 143 ms、第三方套件 49 個 241 ms、顯示設定 117 ms、截圖 647 ms。以上為同機量測，非跨機器 benchmark。
 
-## 功能（v0.1.0）
+## 功能（v0.2.0）
 
 - **設備概覽**：品牌、型號、Android 版本、API、ABI、SoC、解析度、密度、序列號、建置編號、Fingerprint、電池摘要；多裝置下拉切換；快速重啟（系統／Bootloader／Recovery／關機，皆有確認對話框）。
+- **CPU 頻率**：按需讀取各核心目前頻率（`scaling_cur_freq`，MHz）；點擊某個核心顯示該核心的可用頻率表（`scaling_available_frequencies`）。沒有常駐輪詢執行緒。
 - **應用管理**：全部／第三方／系統／已停用套件清單、搜尋、啟動、強制停止、啟用、停用、清除資料、解除安裝（目前使用者）、完全解除安裝、提取 APK、安裝 APK。破壞性動作需二次確認。
 - **顯示與系統**：讀取與套用解析度（`wm size`）、密度（`wm density`）、字體縮放、三種動畫縮放、螢幕逾時；解析度／密度有確認與重置。
 - **電池**：電量、狀態、電源、溫度、電壓；可模擬電量與溫度（`dumpsys battery set ...`），可一鍵重置。
@@ -51,7 +53,12 @@ cargo build --release
 
 # 不開 GUI，直接驗證後端與真機（需已接手機）
 cargo run -- --diagnose
+
+# 真機端到端自測：唯讀查詢 + 截圖檔 + 提取 APK + 可還原電池模擬 + 同值設定寫入
+cargo run -- --selftest-device
 ```
+
+`cargo test` 包含 10 個單元測試（命令建構、解析器、CPU 頻率換算、adb 路徑驗證、請求世代追蹤）與 10 個假 adb 整合測試（精確參數、失敗輸出、逾時終止、截圖檔案、APK 提取、安裝、重啟、CPU 頻率與頻率表）。假 adb 由 `src/bin/fake-adb.rs` 編譯，只作為測試替身，不會進入 Release 的 `gaoji-toolkit.exe`。
 
 需求：Rust 1.80+（本專案以 1.98 編譯）。Windows 上用 MSVC 或 GNU 工具鏈皆可；GitHub Actions 使用 `windows-latest` 預設 MSVC。
 
@@ -59,11 +66,15 @@ cargo run -- --diagnose
 
 ```
 src/
-  main.rs    程式入口、eframe 啟動、--diagnose 後端自測
-  ui.rs      egui 介面（8 個分頁）、事件處理、設定檔
-  adb.rs     AdbClient：非同步 direct adb.exe 呼叫、逾時、裝置／概覽／套件／截圖
-  jobs.rs    背景工作（Job）與回傳事件（Event）
-  model.rs   裝置、電池、顯示、概覽資料結構與輸出解析器（含單元測試）
+  main.rs    程式入口、eframe 啟動、--diagnose、--selftest-device
+  lib.rs     函式庫入口（供二進位與整合測試共用）
+  ui.rs      egui 介面（8 個分頁）、事件處理、請求世代、設定檔
+  adb.rs     AdbClient：非同步 direct adb.exe 呼叫、逾時、裝置／概覽／CPU頻率／套件／截圖
+  jobs.rs    背景工作（Job）、請求信封（Request/Response）、RequestTracker（世代過濾）
+  model.rs   裝置、電池、顯示、概覽資料結構與輸出解析器
+  bin/fake-adb.rs  測試用假 adb（依 sidecar JSON 規則回應）
+tests/
+  adb_integration.rs  10 個假 adb 整合測試
 scripts/
   gui_smoke.py  Windows GUI 冒煙測試（啟動、抓主視窗截圖、關閉）
 .github/workflows/build.yml  GitHub Actions：測試＋release 建置＋artifact
@@ -74,12 +85,13 @@ scripts/
 1. **直接執行 adb.exe，不經 cmd.exe**：`build_command()` 只呼叫真正的 adb 執行檔，並設定 `CREATE_NO_WINDOW`，GUI 下不閃黑窗。
 2. **Tokio 背景 runtime**：UI 只透過兩個 channel 與 worker 溝通；每條命令有 `tokio::time::timeout`，逾時丟棄 future 時 `kill_on_drop(true)` 會終止 adb 子程序。
 3. **並行讀取裝置資訊**：`overview()` 用 `tokio::try_join!` 同時跑四條 adb，不再串行。
-4. **無常駐輪詢**：不啟動任何 CPU 頻率執行緒；切到「顯示與系統」才讀顯示設定，切到應用管理才讀套件清單。
-5. **輸入驗證**：套件名稱在提取 APK 前檢查；解析度格式在套用前檢查。
+4. **無常駐輪詢**：不啟動任何 CPU 頻率執行緒；CPU 頻率只在按「讀取 CPU 頻率」時讀取，切到「顯示與系統」才讀顯示設定，切到應用管理才讀套件清單。
+5. **輸入驗證**：套件名稱在提取 APK 前檢查；解析度格式在套用前檢查；設定中的自訂 adb 路徑必須存在，否則拒絕儲存並清除失效狀態。
+6. **過期事件隔離（v0.2.0）**：每個工作帶 `Request { id, topic }`，UI 的 `RequestTracker` 只接受每個主題最新的回應；切換裝置或清除狀態時丟棄所有裝置主題，且 Action／Install／Extract／Screenshot／Reboot 事件都攜帶 `serial` 並在 UI 再核對目前裝置，避免裝置 A 的延遲結果污染裝置 B。
 
-## 已知限制（v0.1.0）
+## 已知限制（v0.2.0）
 
-- 只支援 ADB 模式（USB／無線 adb），不支援原版的 Fastboot 模式、EDL、腳本模擬器、按鍵模擬、無級調節等進階功能。
+- 只支援 ADB 模式（USB／無線 adb），不支援原版的 Fastboot 模式、EDL、腳本模擬器、按鍵模擬、無級調節等進階功能。這是**部分重製（MVP+）**，並非原版 1:1 完整復刻。
 - 應用管理只顯示套件名稱，不載入應用圖示與中文名稱（避免每列 `dumpsys package`，保持速度）。
 - 截圖為全螢幕 PNG；無原版的區域截圖與長截圖。
 - 目前未做多語言切換（介面為繁體中文）。

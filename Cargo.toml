@@ -1,11 +1,12 @@
 [package]
 name = "gaoji-toolkit"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 description = "Fast, asynchronous Rust reimplementation of Gaoji ToolBox (Android ADB desktop utility)"
 license = "MIT"
 repository = "https://github.com/iskshadow195563/gaoji-toolkit-rs"
 authors = ["iskshadow195563"]
+default-run = "gaoji-toolkit"
 
 [[bin]]
 name = "gaoji-toolkit"
