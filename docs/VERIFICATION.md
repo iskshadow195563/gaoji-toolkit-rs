@@ -121,7 +121,7 @@ cargo test --locked
 cargo build --release --locked
 ```
 
-在 GitHub 遠端 `main` 的乾淨 clone（v0.3.1）上實際執行：`cargo test --locked` → 14 個單元測試 + 13 個整合測試全部通過（27 passed, 0 failed）；`cargo build --release --locked` → Finished release，產物 `target/release/gaoji-toolkit.exe`。完整紀錄見本機 `target/evidence/clean-checkout.txt`。
+在 GitHub 遠端 `main` 的乾淨 clone（v0.4.0，commit `82de608`）上實際執行：`cargo test --locked` → 40 個單元測試 + 25 個假 adb 整合測試 + 1 個 APK fixture 測試全部通過（66 passed, 0 failed）；`cargo build --release --locked` → Finished release，產物 `target/release/gaoji-toolkit.exe` 4,699,136 bytes。完整紀錄見本機 `target/evidence/clean-v040.txt`。
 
 ## 5. GitHub Actions 排程狀況（2026-12-31）
 
