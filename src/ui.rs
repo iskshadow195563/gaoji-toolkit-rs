@@ -4598,7 +4598,7 @@ impl GaojiApp {
         ui.separator();
         ui.label(RichText::new("關於本 Rust 重製版").strong());
         ui.label("本專案為獨立重寫，不包含原版的執行檔、資源或 adb 二進位檔；使用系統或設定指定的 adb.exe。");
-        ui.label("授權：MIT");
+        ui.label("授權：MIT + No Capture License (MITNC-1.1，SPDX：LicenseRef-MITNC-1.1)");
         if ui.link("專案首頁：https://github.com/iskshadow195563/gaoji-toolkit-rs").clicked() {
             open_url = Some("https://github.com/iskshadow195563/gaoji-toolkit-rs");
         }

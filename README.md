@@ -24,7 +24,7 @@ Rust 版的對應設計：
 
 > 實測環境：Windows 11、Redmi Note 10 Pro（Android 13）USB 連線、SDK adb 37.0.3。`--diagnose` 量到：概覽 143 ms、第三方套件 49 個 241 ms、顯示設定 117 ms、截圖 647 ms。以上為同機量測，非跨機器 benchmark。
 
-## 功能（v0.4.0，1:1 復刻進行中）
+## 功能（v0.4.1，1:1 復刻進行中）
 
 - **設備概覽**：品牌、型號、ODM 代號、Android 版本、API、ABI、SoC、主板 ID、內核版本、閃存 UFS/eMMC、開機天數時分、解析度、密度、序列號、建置編號、Fingerprint、電池摘要；多裝置下拉切換；快速重啟（系統／Bootloader／Fastbootd／Recovery／EDL（9008）／關機，皆有確認對話框）；原版「网络调试」無線 ADB（手機 IP → `adb tcpip 5555` → `adb connect`／`disconnect`）。
 - **CPU 頻率**：按需讀取各核心目前頻率（`scaling_cur_freq`，MHz）；點擊某個核心顯示該核心的可用頻率表（`scaling_available_frequencies`）。沒有常駐輪詢執行緒。
@@ -41,7 +41,12 @@ Rust 版的對應設計：
 - **控機腳本（原版 .bat 工作流）**：以 `<exeDir>\Script\*.bat` 為單位選擇、新建、刷新與編輯；輔助視窗「腳本控制／系統控制／軟體控制／按鍵模擬／觸摸模擬」把原版命令片段插入目前游標或取代選區，支援「自動延時」1 秒區塊；「保存并运行」以 UTF-8 無 BOM、CRLF 寫回並交給 Windows `cmd.exe` 執行。片段模板逐字保留原版的尾隨空格、`choice /t`、`goto` 迴圈標籤、`input text`、`screencap`、keyevent 164、長按同點 `input swipe`，以及 `Recovery/Fastboot` 不帶 `-s` 與「显秒」誤用開關等行為。
 - **無級調節**：獨立分頁；字體縮放、視窗／過渡／程序動畫 0.04 步進滑桿（0–4x，放開即套用，无需确认）；鎖屏秒數輸入乘 1000 並二次確認。原版失效的 Window 動畫滑桿已修正並註明。
 - **設定**：自訂 `adb.exe` 路徑或自動偵測、深色／淺色模式、原版五組主題配色循環（首次切換由主題 1 開始，CPU 頻率文字同步套用該主題 RGB）、原版 8 個預設啟動頁選項、推送目錄、截屏推送／刪除、終端清空、允許降級、設定檔位置。
-- **關於**：原版 Main 11.0.0／ADB 1.0.41／.NET 4.7／MaterialSkin2 2.3.1 版本資訊、免責聲明、永久免費宣告、版權列、七個作者連結，以及 Rust 重製版 MIT／專案資訊。
+- **關於**：原版 Main 11.0.0／ADB 1.0.41／.NET 4.7／MaterialSkin2 2.3.1 版本資訊、免責聲明、永久免費宣告、版權列、七個作者連結，以及 Rust 重製版 MITNC-1.1／專案資訊。
+
+## v0.4.1 授權變更
+
+- 專案授權由 MIT 改為 **MIT + No Capture License（MITNC-1.1）**，SPDX：`LicenseRef-MITNC-1.1`；`LICENSE` 為官方完整條文，著作權人為本專案 `iskshadow195563`。
+- 以新授權重建預設 glow 與可選 wgpu 執行檔。
 
 ## v0.4.0 新增（1:1 復刻進行中）
 
@@ -85,7 +90,7 @@ Rust 版的對應設計：
 - 需要 `adb.exe`：放在 exe 同目錄、或 PATH、或 Android SDK 的 `platform-tools`（`ANDROID_HOME`、`%LOCALAPPDATA%\Android\Sdk\platform-tools`），也可在「設定」手動指定。
 - 手機開啟「開發者選項 → USB 偵錯」，接線後在手機允許偵錯金鑰。
 - 從 GitHub Releases 下載 `gaoji-toolkit.exe` 直接執行（無需安裝）。
-- 最新 **v0.4.0**：https://github.com/iskshadow195563/gaoji-toolkit-rs/releases/tag/v0.4.0（zip 內含預設 `gaoji-toolkit.exe` 與白窗環境用的 `gaoji-toolkit-wgpu.exe`）。
+- 最新 **v0.4.1**：https://github.com/iskshadow195563/gaoji-toolkit-rs/releases/tag/v0.4.1（zip 內含預設 `gaoji-toolkit.exe` 與白窗環境用的 `gaoji-toolkit-wgpu.exe`，採用 MITNC-1.1 授權）。
 
 ### GUI 白窗時的替代渲染器
 
@@ -144,15 +149,15 @@ scripts/
 5. **輸入驗證**：套件名稱在提取 APK 前檢查；解析度格式在套用前檢查；設定中的自訂 adb 路徑必須存在，否則拒絕儲存並清除失效狀態。
 6. **過期事件隔離（v0.2.0）**：每個工作帶 `Request { id, topic }`，UI 的 `RequestTracker` 只接受每個主題最新的回應；切換裝置或清除狀態時丟棄所有裝置主題，且 Action／Install／Extract／Screenshot／Reboot 事件都攜帶 `serial` 並在 UI 再核對目前裝置，避免裝置 A 的延遲結果污染裝置 B。
 
-## 已知限制（v0.2.0）
+## 已知差異與刻意不復刻（v0.4.1）
 
-- 只支援 ADB 模式（USB／無線 adb）；EDL 僅提供 `adb reboot edl` 重啟按鈕，不包含 9008 刷機流程；不支援完整 Fastboot 刷機流程、原版全部腳本產生器／模擬器（目前提供多行 shell 腳本與按鍵／觸控 input）、無級調節。
-- 這是**部分重製**，並非原版 1:1 完整復刻。
-- 應用管理只顯示套件名稱，不載入應用圖示與中文名稱（避免每列 `dumpsys package`，保持速度）；套件操作改為單一進行中佇列（操作／重新載入期間按鈕停用），避免同 topic 回應被丟棄。
-- 截圖為全螢幕 PNG；無原版的區域截圖與長截圖。
-- 目前未做多語言切換（介面為繁體中文）。
+- 原版永久常駐 CPU 輪詢不恢復；本專案維持非同步直連 adb、CPU 頻率按需讀取，避免背景耗電與額外 adb 子程序。
+- 原版隱藏透明度、死控件、空事件重載與電池精簡版面 bug 等不可正常操作／破壞性行為不刻意復刻。
 - 電池模擬屬測試用途，部分廠商 ROM 可能忽略；可用「重置電池狀態」還原。
+- APK 圖示支援 PNG/WebP；adaptive XML icon 會 fallback 至 legacy mipmap PNG/WebP，若 APK 只有純 XML／monochrome 圖示則僅顯示名稱。
+- 預設使用 OpenGL(glow) renderer；若特定環境白窗，請改用 wgpu 版本（見上節）。
+- 本重製為功能性復刻，非逐位元組 UI 外觀或原版 bug 重現。
 
 ## 授權與致謝
 
-MIT License（見 [LICENSE](LICENSE)）。敬請保留原版作者 CzJam／Jamcz.com 的署名資訊；本專案是獨立的行為重寫，與原作者無關。
+**MIT + No Capture License（MITNC-1.1，SPDX：`LicenseRef-MITNC-1.1`）**，完整條文見 [LICENSE](LICENSE)。NC 指 **No Capture**，不是 Non-Commercial；本授權為 Source-Available License，非 OSI 開源授權。原條文由 The Shop 維護：https://github.com/the-shop/mitnc 。敬請保留原版作者 CzJam／Jamcz.com 的署名資訊；本專案是獨立的行為重寫，與原作者無關。

@@ -1,6 +1,6 @@
-# v0.4.0 開發中驗證紀錄
+# v0.4.1 驗證紀錄
 
-日期：2026-12-31（Asia/Hong_Kong）
+日期：2026-12-31（功能驗證）、2027-01-01（MITNC-1.1 授權變更）
 環境：Windows 11（x64）、Rust 1.98、Redmi Note 10 Pro（Android 13）USB、SDK adb 37.0.3。
 
 ## 1. 自動化測試（本機）
@@ -122,6 +122,14 @@ cargo build --release --locked
 ```
 
 在 GitHub 遠端 `main` 的乾淨 clone（v0.4.0，commit `82de608`）上實際執行：`cargo test --locked` → 40 個單元測試 + 25 個假 adb 整合測試 + 1 個 APK fixture 測試全部通過（66 passed, 0 failed）；`cargo build --release --locked` → Finished release，產物 `target/release/gaoji-toolkit.exe` 4,699,136 bytes。完整紀錄見本機 `target/evidence/clean-v040.txt`。
+
+### v0.4.1 Release（MITNC-1.1）
+
+- Release 頁：https://github.com/iskshadow195563/gaoji-toolkit-rs/releases/tag/v0.4.1
+- 授權變更：專案由 MIT 改為 **MIT + No Capture License (MITNC-1.1)**，SPDX `LicenseRef-MITNC-1.1`；`LICENSE` 為官方完整條文，著作權人為 `iskshadow195563`。
+- `NC` 指 **No Capture**，不是 Non-Commercial；官方將此授權標示為 Source-Available License（非 OSI Open Source）。官方倉庫：https://github.com/the-shop/mitnc
+- `Cargo.toml` 套件版本 `0.4.1`，license 欄位 `LicenseRef-MITNC-1.1`；預設 glow 與 wgpu 執行檔皆已重建。
+- 功能與 v0.4.0 相同；66 項測試全部通過。
 
 ### v0.4.0 Release
 
